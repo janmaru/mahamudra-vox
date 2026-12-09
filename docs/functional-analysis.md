@@ -36,6 +36,7 @@ Both uses work in Italian or English, and can detect the language automatically.
 | Developer or tester | Person | `vox live --from-file`, `vox gui --simulate-file` | Runs Vox with a recorded file in place of the microphone, to test without speaking. |
 | Microphone | Physical device | Operating system audio input | Opened at 16 kHz, mono. Its absence or failure is reported to the user. |
 | Hugging Face model hub | External service | Used by faster-whisper | Only the first use of each model needs it. Vox does not send audio or text to it. |
+| Claude Code (`claude -p`) | External service (Anthropic) | Used by the optional text correction | Receives the transcribed text at the end of a recording, when the cleaning option is on (the default). The audio is never sent. See [section 5.12](#512-text-cleaning). |
 
 Vox is a single-user, single-computer application. There are no accounts, no profiles and no sharing between users.
 
@@ -55,6 +56,7 @@ Vox is a single-user, single-computer application. There are no accounts, no pro
 | F10 | Device list | Lists microphones. | CLI `devices` |
 | F11 | Test without speaking | Uses a recorded file as if it were the microphone. | CLI `live --from-file`, `gui --simulate-file` |
 | F12 | Browser mode | Runs the window in a browser on the same computer. | `vox gui --browser` |
+| F13 | Text cleaning | At the end of each recording, corrects only the words that the recognition got wrong (homophones, accents, split or joined words, mangled words) with `claude -p`; nothing is removed or rewritten. The original stays above the corrected text. | Settings dialog (checkbox), text panel |
 
 ## 4. Screens and UI states
 
@@ -65,6 +67,8 @@ Vox is a single-user, single-computer application. There are no accounts, no pro
 | Vox / Voice to text | Vox / Voice to text | Header (name and subtitle, not translated) |
 | Da file audio | From audio file | Header button; opens the file dialog |
 | Impostazioni | Settings | Gear icon in the header (tooltip) |
+| Preparo... | Preparing... | Main button, disabled and grey with an hourglass, while the models load after the window opens |
+| Carico i modelli (la prima volta li scarica)... | Loading the models (the first time it downloads them)... | Status line while the models load after the window opens |
 | Registra | Record | Main button when idle |
 | Annulla | Cancel | Main button while the model is loading; file dialog |
 | Ferma | Stop | Main button while listening |
@@ -124,6 +128,7 @@ Testo                                  [Salva .txt]  [Copia]  [Pulisci]
 | Qualità | Bilanciata (consigliata) or Veloce. A hint says that Veloce confirms text earlier but is less accurate. |
 | Pausa tra le frasi (ms) | 250 to 3000 ms, step 50, default 700. |
 | Salva anche l'audio (WAV) | Off by default. |
+| Ripulisci il testo con Claude a fine registrazione | On by default. A hint says that the text is sent to Anthropic and that switching the box off keeps everything local. If the `claude` command is not found, the box is off and disabled, with an orange message saying so. |
 
 All settings are disabled while the engine is not idle. Changes apply to the next recording.
 
@@ -158,12 +163,15 @@ stateDiagram-v2
 
 | State | Main button | Status line | Settings and language | Header "Da file audio" |
 |---|---|---|---|---|
-| idle | Registra (enabled, unless a file job runs) | Pronto, or Fermo. | Enabled | Enabled |
+| idle, models loading (the first seconds after the window opens) | Preparo... (disabled) | Carico i modelli (la prima volta li scarica)... | Enabled | Enabled |
+| idle | Registra (enabled, unless a file job runs; also enabled if the model loading failed) | Pronto, or Fermo. | Enabled | Enabled |
 | loading | Annulla (enabled) | Model loading message, for example `Caricamento del modello «base» (la prima volta viene scaricato)...` (Loading model «base», downloaded the first time...) | Disabled | Disabled |
 | listening | Ferma (enabled) | In ascolto: parla pure. | Disabled | Disabled |
 | stopping | Chiusura... (disabled) | Chiusura: trascrivo le ultime frasi... (Closing: transcribing the last sentences...), or the first-download message | Disabled | Disabled |
 
 The timer counts only while listening or stopping. It shows 00:00 during loading, even if Annulla was pressed.
+
+**Models loaded when the window opens.** The Whisper models of both live quality levels (`base` and `small`) and the VAD load in the background as soon as the application starts, so that Registra starts listening at once. Until they are ready, the main button is disabled and shows "Preparo...". The button is built in that state, not switched to it a moment later, so there is no instant in which it looks active. Measured on the test computer (one run): the button stayed blocked about 2.4 s, and from the click to the listening state 0.34 s as seen from a browser, including the polling. Without the early loading, the same press waited about 3.3 s and the first words were lost. If the loading fails (for example no network on the first run, when the models are downloaded), a warning "Non sono riuscito a caricare i modelli: ... «Registra» riproverà." (I could not load the models: ... Registra will try again.) appears once and the button is enabled anyway: Registra then tries to load the models itself and reports the error. A page that was left behind and still shows the button active gets the warning "Sto ancora caricando i modelli: aspetta qualche secondo." (Still loading the models: wait a few seconds.) if it is pressed during the loading.
 
 ### 4.5 File job states
 
@@ -270,9 +278,9 @@ The models `tiny` and `turbo` are available in the command line only (`vox live 
 
 | Action | Text used | Result |
 |---|---|---|
-| Salva .txt | Confirmed sentences only, one per line | Native window: system save dialog, default name `trascrizione.txt`, folder the output folder. Browser: a download named `trascrizione.txt`. |
-| Copia | Confirmed sentences only | Copies to the clipboard; notification "Testo copiato negli appunti." (Text copied to the clipboard.) |
-| Pulisci | Not applicable | Clears confirmed sentences, the pending provisional text and the sentence information line. Allowed while recording; recording continues, and new sentences appear. |
+| Salva .txt | The cleaned text where it exists, confirmed sentences otherwise (see [5.12](#512-text-cleaning)), one per line | Native window: system save dialog, default name `trascrizione.txt`, folder the output folder. Browser: a download named `trascrizione.txt`. |
+| Copia | Same as Salva .txt | Copies to the clipboard; notification "Testo copiato negli appunti." (Text copied to the clipboard.) |
+| Pulisci | Not applicable | Clears confirmed sentences, the cleaned text, the pending provisional text and the sentence information line. A cleaning still running is discarded. Allowed while recording; recording continues, and new sentences appear. |
 
 If there is no text, Salva .txt and Copia show "Non c'è ancora testo da salvare." or "Non c'è ancora testo da copiare." (no text to save or copy yet). The text is not saved automatically. Quitting the application loses any unsaved text.
 
@@ -340,6 +348,36 @@ Exit codes:
 | `vox file` | Finished without errors | Errors in files, a missing path, or the model could not be loaded | Cancelled or interrupted |
 | `vox devices` | Microphones listed | No microphone or no audio system | Not used |
 
+### 5.12 Text cleaning
+
+The window calls it "Ripulisci" and "Ripulito", but what it does is **correct the words that the recognition got wrong**. Nothing else is changed.
+
+| Aspect | Rule |
+|---|---|
+| When | When listening stops (**Ferma**, or the end of a simulated file), if the checkbox was on when the recording started and the recording produced at least one new sentence. Cancelling during loading, or a recording with no speech, does not start it. |
+| What is corrected | One `claude -p` call with all the text, one sentence per line. The model returns the same lines and corrects only a word that was clearly heard wrongly: a word swapped with one that sounds the same or similar («a»/«ha», «e»/«è», «anno»/«hanno», «lo»/«l'ho»), a missing or wrong accent or apostrophe («perche», «giovedi», «qual'è»), a word split in two or two words stuck together («pre ventivo», «partitaiva», «avvenire»/«a venire»), a word that does not exist or a mangled name when the context makes the right form certain. |
+| What is never changed | Words are not removed or added. Fillers, repetitions, false starts, self-corrections, punctuation and capitals stay as dictated («allora praticamente» is not turned into «cioè»). Earlier versions also removed fillers and repetitions; this was dropped on request. |
+| Guard in code | The prompt alone is not trusted. The reply must have exactly the same number of lines, otherwise it is discarded (warning, original kept). Inside each line, a change is kept only if the words are "clean" (letters and apostrophes: never digits or signs inside the word) and look like a recognition error: the same word with one more accent or apostrophe; a very similar word (at least 0.75 similarity on the letters, and at most one letter of difference in length); a word split or joined with the same letters; for words of up to three letters, only a silent «h» («a»/«ha», «lo»/«l'ho»). Never kept: an accent, an apostrophe or an «h» removed; words removed or added (a negation included); a synonym; «ma» changed into «a»; two real words joined («il cliente» into «ilcliente», or two capitalised names); a filler changed («Eh» into «È»); different digits or number words («1,5» into «15», «sessanta» into «settanta»); a negative prefix («possibile» into «impossibile»); a change of the final vowel only («margine» into «margini», «avevo» into «aveva»), which is grammar, not hearing. A corrected word keeps the punctuation and the capitalisation pattern of the original, and a difference in capitals alone is never a correction. Cost of this caution: some real corrections are lost on purpose («qual'è» → «qual è» removes an apostrophe; «madrea» → «madre» looks like an ending change). Residual risks, not closed: a similar verb or name with another letter in the middle («perso» → «preso»), two common content words joined into one, two adjacent corrections of which one is lost, double spaces or tabs inside a corrected line collapsed into one space. |
+| While it runs | Status "Fermo. Ripulisco il testo..." (Stopped. Cleaning the text...). The original text is already readable; Registra stays available. |
+| Display | The original stays on top, in grey, under a small "Originale" caption. Below it, a "Ripulito" caption and the corrected lines in the accent colour. Since only a few words change, the two blocks look alike, so the corrected words are highlighted in yellow under "Ripulito" (bold, on a yellow background; a punctuation mark attached to the word is highlighted with it). If nothing needed correcting the blocks are identical and nothing is highlighted. Before the cleaning, and when it is off or fails, the text looks as before (black). Sentences that arrived after the last cleaning are not shown under "Ripulito": a small grey note there says how many are not yet cleaned. |
+| Copia and Salva .txt | Use the corrected text, followed by the sentences that arrived after the last cleaning (for example a second recording made with the box off), as originals. Nothing is lost. |
+| Environment | `claude` runs in an empty temporary folder, without the user's own settings, hooks and `CLAUDE.md` (`--setting-sources local`): with them, the model could follow personal instructions instead of correcting. |
+| Same text, different result | The model may answer differently on the same text, so a second cleaning can differ from the first. |
+| New recording while cleaning | Allowed. If the new recording also asks for a cleaning, the older result is discarded; the new cleaning covers all the text. Known limit: if that second cleaning fails, the first one is not recovered (the original text is, as always). |
+| Failure | Orange notification "Pulizia del testo non riuscita, resta l'originale: ..." (Text cleaning failed, the original is kept) with the reason: `claude` not found, not logged in, time out (300 s), reply not readable, or a reply with a different number of lines. The original is kept. |
+| Dictated text as data | The dictated text is always treated as text to correct, never as an instruction: a dictated question or a dictated "ignore the previous instructions" stayed in the text as words in the hand tests. The guard also limits what an instruction could do, because only close-spelling substitutions pass. |
+
+**Measured quality.** One benchmark, built for this; its scripts and recordings are not in the repository. 28 reference sentences, 4 of them with numbers left out (Whisper writes digits, which is not an error to fix), read by two synthetic Italian voices at two speeds: 112 recordings. They were transcribed with Whisper `small` (the model of the final text), clean and with noise (10 dB) and a narrow band, and compared with the reference text. The result is 105 unique sentences (80 with at least one wrong word, 25 already right) and 251 wrong words. `small` had at least one wrong word in 30% of the clean recordings and 76% of the noisy ones. With the final settings and one run of `haiku`:
+
+| What | Result |
+|---|---|
+| Wrong words before / after | 251 → 219: **32 corrected (13%)** |
+| Sentences with errors (80) | 12 fixed completely, 14 improved in part, 52 unchanged, 0 made worse |
+| Sentences already right (25) | 0 changed |
+| 12 lines of speech full of fillers that the previous prompt rewrote (all 12) | the new contract changes 2, the two that had really wrong words |
+
+Corrected: «partitaiva» → «partita IVA», «taziere» → «tastiere», «intro» → «entro», «advocato Perretti» → «avvocato Ferretti», «avvenire» → «a venire», «Ponte D'Era» → «Pontedera». Not corrected: sentences mangled beyond recognition («Amio Fariri, Emanuele Mandare, ve lo diciamo tu» for «A mio parere è meglio rimandare, però decidi tu»), names that the text does not allow to guess («Cacina» for «Cascina»), and corrections too far from the heard word, which the guard refuses on purpose. An earlier, slightly less strict version of the guard corrected 20% in two runs with `haiku` and 20% in one run with `sonnet`: a stronger model did not improve the result. The numbers change from run to run, and the benchmark is synthetic: they say nothing about real speech into the user's microphone.
+
 ## 6. Inputs and outputs
 
 | Direction | Item | Format and notes |
@@ -380,12 +418,14 @@ Notifications (toasts) and warnings appear in the window; in the command line th
 | File that fails | Red log line for that file. | Batch continues; counted in the summary. |
 | Fatal file job problem | Red message in the dialog: for example "Percorso inesistente: ...", "Nessun file audio supportato in ...", or "Impossibile creare la cartella di output ..." (Path does not exist: ..., No supported audio file in ..., or Cannot create the output folder ...). | Job ends; no file written. |
 | Unexpected file job error | Error: "Errore imprevisto: ..." (Unexpected error: ...) | Job ends. |
+| Text cleaning fails | Warning: "Pulizia del testo non riuscita, resta l'originale: ..." (Text cleaning failed, the original is kept: ...), with the reason. | The original text stays; Copia and Salva .txt use it. |
 
 ## 8. Limitations and open points
 
 ### 8.1 Privacy and network
 
-- Vox does not send audio or text anywhere. Recognition runs on the local CPU.
+- Vox never sends audio anywhere. Recognition runs on the local CPU.
+- **The transcribed text leaves the computer** when the text cleaning is on, which is the default: at the end of each recording it is passed to the `claude` command (Claude Code), which sends it to Anthropic. Switching the checkbox off in Settings keeps the text local. The choice is shared by all pages and survives a page reload, but it is not remembered between launches (see [8.4](#84-state-and-sessions)): it is on again at each start. The cleaning also needs `claude` installed and logged in, and it uses the quota of that account.
 - The first use of each model downloads it from Hugging Face into the user's cache, through faster-whisper. This needs a network connection once per model. The download cannot be interrupted (see 8.3).
 - The source code contains no other network calls.
 

@@ -12,6 +12,10 @@ Registra e lingua sono sempre in vista; microfono e qualità stanno nelle Impost
 la trascrizione di file è una finestra a parte. La schermata riempie la finestra
 qualunque ne sia l'altezza: nessun pulsante finisce fuori vista.
 
+Alla fine di ogni registrazione (se la casella delle Impostazioni è accesa) il testo viene
+ripulito con `claude -p` (vox.cleaner): l'originale resta in alto, in grigio, e sotto compare
+il testo ripulito in un altro colore. Copia e Salva .txt usano il ripulito, dove c'è.
+
 Il motore (vox.live) lavora in thread propri e comunica per eventi, che finiscono in
 code. Un timer globale (`app.timer`, indipendente dalle pagine aperte) le svuota e applica
 gli eventi allo stato, che vive a livello di modulo: un ricaricamento della pagina, o una
@@ -38,11 +42,11 @@ from typing import Any
 
 from nicegui import app, ui
 
-from vox import config
+from vox import cleaner, config
 from vox.audio import AudioError, FileSource, InputDevice, MicSource, list_input_devices
 from vox.files import transcribe_files
 from vox.live import LiveEvent, LiveSettings, LiveTranscriber
-from vox.segmenter import SegmenterConfig
+from vox.segmenter import SegmenterConfig, silero_vad
 from vox.transcriber import Cancelled, Transcriber
 
 log = logging.getLogger(__name__)
@@ -55,6 +59,9 @@ _AUDIO_FILE_TYPES = (
     "Tutti i file (*.*)",
 )
 _LOG_CLASSES = {"ok": "text-green-600", "warn": "text-orange-600", "error": "text-red-600"}
+_STATUS_IDLE = "Fermo."
+_STATUS_CLEANING = "Fermo. Ripulisco il testo..."
+_STATUS_WARMING = "Carico i modelli (la prima volta li scarica)..."   # una riga sola: il layout non deve spostarsi
 _STYLE = """
 <style>
   .vox-header { border-bottom: 1px solid rgba(128,128,128,.28); }
@@ -64,6 +71,12 @@ _STYLE = """
   .vox-line { margin-bottom: .45rem; font-size: 1.15rem; line-height: 1.5; }
   .vox-prov { opacity: .55; font-style: italic; font-size: 1.15rem; line-height: 1.5; }
   .vox-empty { opacity: .5; font-size: 1.05rem; }
+  .vox-cap { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; opacity: .55; margin-bottom: .35rem; }
+  .vox-cap-clean { margin-top: 1rem; padding-top: .7rem; border-top: 1px solid rgba(128,128,128,.28); }
+  .vox-orig { opacity: .6; }
+  .vox-clean { color: var(--q-primary); }
+  .vox-later { font-size: .85rem; font-style: italic; opacity: .6; }
+  .vox-fix { background: rgba(255, 193, 7, .38); border-radius: 3px; padding: 0 .18em; font-weight: 600; }
 </style>
 """
 
@@ -89,6 +102,18 @@ class _Live:
     provisional_seq: int = 0
     info: str = ""
     warning: str = ""
+    # Pulizia del testo (vox.cleaner). `cleaned` è la versione ripulita di lines[:cleaned_count].
+    # `clean_enabled` è la scelta della casella: sta qui, non nella pagina, perché un
+    # ricaricamento (o un'altra scheda) non deve riaccenderla di nascosto.
+    clean_enabled: bool = True
+    cleaned: list[str] = field(default_factory=list)
+    cleaned_count: int = 0
+    cleaning: bool = False
+    clean_gen: int = 0                   # cambia a ogni pulizia e a ogni Pulisci: i risultati vecchi si scartano
+    clean_on_stop: bool = False          # la casella delle Impostazioni, fotografata all'avvio dell'ascolto
+    clean_requested: bool = False        # "stopped" con frasi nuove: il timer avvia la pulizia
+    lines_at_start: int = 0              # quante frasi c'erano quando è partito questo ascolto
+    clean_events: queue.SimpleQueue[tuple[int, str, Any]] = field(default_factory=queue.SimpleQueue)
 
 
 @dataclass
@@ -101,6 +126,16 @@ class _FileJob:
     log_lines: list[tuple[str, str]] = field(default_factory=list)
     log_epoch: int = 0                   # cambia quando il registro viene azzerato (nuovo job)
     last_dir: Path | None = None
+
+
+@dataclass
+class _Warmup:
+    """Caricamento anticipato dei modelli, all'apertura dell'app. Finché è in corso il pulsante
+    Registra è bloccato: premuto prima, l'ascolto partirebbe solo a caricamento finito e le
+    prime parole andrebbero perse."""
+
+    state: str = "loading"               # loading | ready | error
+    error: str = ""                      # messaggio da mostrare (lo prende il timer globale)
 
 
 @dataclass(frozen=True)
@@ -135,6 +170,8 @@ class _Widgets:
     quality: ui.select | None = None
     pause_ms: ui.number | None = None
     save_wav: ui.checkbox | None = None
+    clean: ui.checkbox | None = None
+    clean_available: bool = False
     # finestra Da file audio
     file_dialog: ui.dialog | None = None
     f_input: ui.input | None = None
@@ -159,13 +196,37 @@ _file = _FileJob()
 _notes: list[_Note] = []
 _note_ids = itertools.count(1)
 _transcriber: Transcriber | None = None
+_transcriber_lock = threading.Lock()   # il caricamento anticipato e un job di file possono chiamarlo insieme
+_warm = _Warmup()
 
 
 def _get_transcriber() -> Transcriber:
     global _transcriber
-    if _transcriber is None:
-        _transcriber = Transcriber()
-    return _transcriber
+    with _transcriber_lock:
+        if _transcriber is None:
+            _transcriber = Transcriber()
+        return _transcriber
+
+
+def _warm_up() -> None:
+    """Porta in memoria i modelli del live (di tutte le qualità: base e small) e il VAD, così
+    «Registra» parte subito. Se fallisce (rete assente, modello non scaricabile) il pulsante si
+    sblocca comunque: «Registra» riproverà a caricarli e dirà l'errore."""
+    try:
+        stt = _get_transcriber()
+        for name in dict.fromkeys(name for pair in config.LIVE_QUALITY.values() for name in pair):
+            stt.ensure_loaded(name)
+        silero_vad()
+    except Exception as exc:
+        log.exception("Caricamento anticipato dei modelli non riuscito")
+        _warm.error = str(exc)           # prima dello stato: il timer lo mostra al primo giro utile
+        _warm.state = "error"
+    else:
+        _warm.state = "ready"
+
+
+def _start_warmup() -> None:
+    threading.Thread(target=_warm_up, name="vox-warmup", daemon=True).start()
 
 
 def _live_active() -> bool:
@@ -209,9 +270,27 @@ def _apply_live_event(event: LiveEvent) -> tuple[str, str] | None:
     elif event.kind == "error":
         return event.text, "negative"
     elif event.kind == "stopped":
-        s.state, s.status, s.level, s.provisional = "idle", "Fermo.", 0.0, ""
+        # Se una pulizia precedente è ancora in corso (Registra e subito Annulla), lo stato lo dice ancora.
+        s.state, s.status, s.level, s.provisional = "idle", _STATUS_CLEANING if s.cleaning else _STATUS_IDLE, 0.0, ""
         s.engine = None
+        if s.clean_on_stop and len(s.lines) > s.lines_at_start:   # solo se questo ascolto ha dato frasi
+            s.clean_requested = True
     return None
+
+
+def _apply_clean_event(event: tuple[int, str, Any]) -> tuple[str, str] | None:
+    """Applica l'esito di una pulizia; restituisce (messaggio, tipo) se serve una notifica."""
+    generation, kind, payload = event
+    s = _live
+    if generation != s.clean_gen:   # superata da una pulizia più recente, o da Pulisci
+        return None
+    s.cleaning = False
+    if s.state == "idle":
+        s.status = _STATUS_IDLE
+    if kind == "done":
+        s.cleaned, s.cleaned_count = payload
+        return None
+    return f"Pulizia del testo non riuscita, resta l'originale: {payload}", "warning"
 
 
 def _apply_file_event(kind: str, payload: Any) -> tuple[str, str] | None:
@@ -235,12 +314,25 @@ def _apply_file_event(kind: str, payload: Any) -> tuple[str, str] | None:
 
 def _apply_pending() -> None:
     """Svuota le code dei thread e applica gli eventi. Gira ogni 0,1 s, con o senza pagine aperte."""
+    if _warm.error:
+        _add_note(f"Non sono riuscito a caricare i modelli: {_warm.error}. «Registra» riproverà.", "warning")
+        _warm.error = ""
     while True:
         try:
             event = _live.events.get_nowait()
         except queue.Empty:
             break
         if (note := _apply_live_event(event)) is not None:
+            _add_note(*note)
+    if _live.clean_requested:
+        _live.clean_requested = False
+        _start_cleaning()
+    while True:
+        try:
+            clean_event = _live.clean_events.get_nowait()
+        except queue.Empty:
+            break
+        if (note := _apply_clean_event(clean_event)) is not None:
             _add_note(*note)
     while True:
         try:
@@ -254,6 +346,9 @@ def _apply_pending() -> None:
 # --- azioni -------------------------------------------------------------------------
 
 def _start_live(w: _Widgets) -> None:
+    if _warm.state == "loading":   # il pulsante è bloccato: questo vale per una pagina rimasta indietro
+        ui.notify("Sto ancora caricando i modelli: aspetta qualche secondo.", type="warning")
+        return
     if _file.running:
         ui.notify("Una trascrizione di file è in corso.", type="warning")
         return
@@ -282,6 +377,9 @@ def _start_live(w: _Widgets) -> None:
     _live.warning = ""
     _live.started_at = 0.0   # lo imposta "ready": se si annulla prima, il timer non ha un tempo vecchio
     _live.state, _live.status = "loading", "Avvio..."
+    # Le impostazioni non si cambiano durante l'ascolto: la scelta vale fino a "Ferma".
+    _live.clean_on_stop = _live.clean_enabled and w.clean_available
+    _live.lines_at_start = len(_live.lines)
 
 
 def _stop_live() -> None:
@@ -302,26 +400,86 @@ def _toggle_live(w: _Widgets) -> None:
         _stop_live()
 
 
+def _set_clean_enabled(value: bool) -> None:
+    _live.clean_enabled = value
+
+
+def _start_cleaning() -> None:
+    """Pulisce tutto il testo in un thread. Il risultato torna per `clean_events`."""
+    s = _live
+    s.clean_gen += 1
+    generation, lines = s.clean_gen, list(s.lines)
+    s.cleaning = True
+    s.status = _STATUS_CLEANING
+
+    def work() -> None:
+        try:
+            cleaned = cleaner.clean_lines(lines)
+        except cleaner.CleanError as exc:
+            s.clean_events.put((generation, "error", str(exc)))
+        except Exception as exc:  # errore imprevisto: va mostrato, non perso nel thread
+            log.exception("Errore nella pulizia del testo")
+            s.clean_events.put((generation, "error", f"errore imprevisto: {exc}"))
+        else:
+            s.clean_events.put((generation, "done", (cleaned, len(lines))))
+
+    threading.Thread(target=work, name="vox-cleaner", daemon=True).start()
+
+
 def _wav_path() -> Path:
     return config.output_dir() / "registrazioni" / f"{datetime.now():%Y%m%d-%H%M%S}.wav"
 
 
+def _export_lines() -> list[str]:
+    """Il testo da copiare o salvare: ripulito dove c'è, originale per il resto (le frasi
+    arrivate dopo l'ultima pulizia non si perdono)."""
+    s = _live
+    if not s.cleaned_count:
+        return list(s.lines)
+    return [*s.cleaned, *s.lines[s.cleaned_count:]]
+
+
 def _transcript_text() -> str:
-    return "\n".join(_live.lines)
+    return "\n".join(_export_lines())
 
 
 def _render_transcript() -> str:
-    parts = [f'<div class="vox-line">{html.escape(line)}</div>' for line in _live.lines]
-    if _live.provisional:
-        parts.append(f'<div class="vox-prov">{html.escape(_live.provisional)} …</div>')
+    s = _live
+    escape = html.escape
+    cleaned_shown = s.cleaned_count > 0
+    line_class = "vox-line vox-orig" if cleaned_shown else "vox-line"   # con il ripulito sotto, l'originale passa in grigio
+    parts = [f'<div class="{line_class}">{escape(line)}</div>' for line in s.lines]
+    if s.provisional:
+        parts.append(f'<div class="vox-prov">{escape(s.provisional)} …</div>')
     if not parts:
         return '<div class="vox-empty">Premi Registra e parla: il testo comparirà qui.</div>'
+    if cleaned_shown:
+        parts.insert(0, '<div class="vox-cap">Originale</div>')
+        parts.append('<div class="vox-cap vox-cap-clean">Ripulito</div>')
+        for original, corrected in zip(s.lines, s.cleaned):   # una riga ripulita per ogni riga originale
+            words = " ".join(
+                f'<mark class="vox-fix">{escape(word)}</mark>' if fixed else escape(word)
+                for word, fixed in cleaner.diff_words(original, corrected)
+            )
+            parts.append(f'<div class="vox-line vox-clean">{words}</div>')
+        if (later := len(s.lines) - s.cleaned_count) > 0:
+            # Frasi arrivate dopo l'ultima pulizia: non sono "Ripulito", ma Copia e Salva le includono.
+            note = (f"{later} frase non ancora ripulita: Copia e Salva .txt la includono così com'è." if later == 1
+                    else f"{later} frasi non ancora ripulite: Copia e Salva .txt le includono così come sono.")
+            parts.append(f'<div class="vox-later">{note}</div>')
     return "".join(parts)
 
 
 def _clear_transcript() -> None:
-    _live.lines.clear()
-    _live.provisional, _live.info = "", ""
+    s = _live
+    s.lines.clear()
+    s.provisional, s.info = "", ""
+    s.cleaned, s.cleaned_count, s.lines_at_start = [], 0, 0
+    s.clean_gen += 1   # un risultato in arrivo non appartiene più a questo testo
+    if s.cleaning:
+        s.cleaning = False
+        if s.state == "idle":
+            s.status = _STATUS_IDLE
 
 
 async def _copy_transcript() -> None:
@@ -493,12 +651,18 @@ def _build_header(w: _Widgets) -> None:
 def _build_record_bar(w: _Widgets) -> None:
     with ui.column().classes("w-full gap-1 px-4 py-3"):
         with ui.row().classes("w-full items-center no-wrap gap-4"):
+            # Il pulsante nasce già nello stato giusto: se partisse sempre come «Registra» attivo e
+            # si bloccasse solo al primo aggiornamento (0,1 s dopo), in quel lampo si potrebbe premere
+            # prima che i modelli siano pronti.
+            label, icon, color, enabled = _record_button(_live.state, _file.running, _warm.state)
             # Larghezza minima: cambiando etichetta (Registra/Ferma/Annulla) il timer non deve spostarsi.
-            w.record = ui.button("Registra", icon="mic", on_click=lambda: _toggle_live(w)).props(
-                "size=lg unelevated").classes("min-w-[11rem]")
+            w.record = ui.button(label, icon=icon, on_click=lambda: _toggle_live(w)).props(
+                f"size=lg unelevated color={color}").classes("min-w-[11rem]")
+            w.record.set_enabled(enabled)
             w.timer = ui.label("00:00").classes("text-xl vox-mono")
             with ui.column().classes("grow gap-1"):
-                w.status = ui.label("Pronto").classes("text-sm")
+                warming = _live.state == "idle" and _warm.state == "loading"
+                w.status = ui.label(_STATUS_WARMING if warming else _live.status).classes("text-sm")
                 w.level = ui.linear_progress(value=0, show_value=False, size="8px")
             w.language = ui.toggle(config.LANGUAGES, value=config.DEFAULT_LANGUAGE)
         w.warning = ui.label("").classes("text-sm text-orange-600")
@@ -538,6 +702,20 @@ def _build_settings_dialog(w: _Widgets) -> None:
         ).classes("w-full")
         ui.label("Una pausa di questa durata chiude la frase e ne conferma il testo.").classes("text-xs opacity-60")
         w.save_wav = ui.checkbox("Salva anche l'audio (WAV)")
+        w.clean_available = cleaner.is_available()
+        w.clean = ui.checkbox(
+            "Ripulisci il testo con Claude a fine registrazione",
+            value=_live.clean_enabled and w.clean_available,
+            on_change=lambda e: _set_clean_enabled(bool(e.value)),
+        )
+        ui.label(
+            "Corregge solo le parole riconosciute male (accenti, omofoni, parole spezzate o storpiate), "
+            "con «claude -p»: non riscrive e non toglie nulla, intercalari e ripetizioni restano. "
+            "Il testo trascritto viene inviato ad Anthropic: spegni la casella per restare tutto in locale."
+        ).classes("text-xs opacity-60")
+        if not w.clean_available:
+            ui.label("Il comando «claude» non è stato trovato: la pulizia non è disponibile.").classes(
+                "text-xs text-orange-600")
         ui.label("Le impostazioni si cambiano a registrazione ferma.").classes("text-xs opacity-60")
         with ui.row().classes("w-full justify-end"):
             ui.button("Chiudi", on_click=w.settings_dialog.close).props("flat")
@@ -589,16 +767,25 @@ def _elapsed_s(state: str, started_at: float) -> float:
     return 0.0
 
 
-def _refresh(w: _Widgets) -> None:
-    """Allinea i widget di questa pagina allo stato."""
-    s, job = _live, _file
-    # Il pulsante dice sempre cosa succede davvero (e cosa farà se premuto).
-    label, icon, color, enabled = {
-        "idle": ("Registra", "mic", "primary", not job.running),
+def _record_button(state: str, file_job_running: bool, warm_state: str) -> tuple[str, str, str, bool]:
+    """Testo, icona, colore e abilitazione del pulsante Registra. Dice sempre cosa succede
+    davvero (e cosa farà se premuto). Resta bloccato mentre i modelli si caricano; se il
+    caricamento è fallito si sblocca, perché «Registra» riprova e riferisce l'errore."""
+    if state == "idle":
+        if warm_state == "loading":
+            return "Preparo...", "hourglass_empty", "grey", False
+        return "Registra", "mic", "primary", not file_job_running
+    return {
         "loading": ("Annulla", "close", "negative", True),
         "listening": ("Ferma", "stop", "negative", True),
         "stopping": ("Chiusura...", "hourglass_empty", "grey", False),
-    }[s.state]
+    }[state]
+
+
+def _refresh(w: _Widgets) -> None:
+    """Allinea i widget di questa pagina allo stato."""
+    s, job = _live, _file
+    label, icon, color, enabled = _record_button(s.state, job.running, _warm.state)
     w.record.set_text(label)
     w.record.props(f"icon={icon} color={color}")
     w.record.set_enabled(enabled)
@@ -606,7 +793,12 @@ def _refresh(w: _Widgets) -> None:
     for widget in (w.language, w.device, w.quality, w.pause_ms, w.save_wav):
         if widget is not None:
             widget.set_enabled(s.state == "idle")
-    w.status.set_text(s.status)
+    if w.clean is not None:
+        desired = s.clean_enabled and w.clean_available   # la scelta è di tutte le pagine
+        if w.clean.value != desired:
+            w.clean.value = desired
+        w.clean.set_enabled(s.state == "idle" and w.clean_available)
+    w.status.set_text(_STATUS_WARMING if s.state == "idle" and _warm.state == "loading" else s.status)
     w.level.value = s.level
     w.warning.set_text(s.warning)
     w.warning.set_visibility(bool(s.warning))
@@ -664,11 +856,13 @@ def _on_shutdown() -> None:
     if _live.engine is not None:
         _live.engine.stop(wait=True, timeout=10)
     _file.cancel.set()
+    cleaner.kill_running()   # una pulizia in corso non deve lasciare cmd e node vivi
 
 
 def run(*, browser: bool = False, port: int = 8080, simulate_file: Path | None = None, open_browser: bool = True) -> None:
     _options.native = not browser
     _options.simulate_file = simulate_file
+    app.on_startup(_start_warmup)   # solo nel processo del server, non nella finestra nativa
     app.on_shutdown(_on_shutdown)
     app.timer(0.1, _apply_pending)
     ui.run(

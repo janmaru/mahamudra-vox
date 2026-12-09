@@ -47,6 +47,8 @@ flowchart TB
     subgraph Batch
         FILES["files.py  transcribe_files"]
     end
+    CLN["cleaner.py  clean_lines"]
+    CLAUDE["claude -p  Claude Code (external)"]
     STT["transcriber.py  Transcriber"]
     CFG["config.py  constants and defaults"]
     FW["faster-whisper  WhisperModel and VAD"]
@@ -58,7 +60,9 @@ flowchart TB
     GUI --> LIVE
     GUI --> FILES
     GUI --> AUD
+    GUI --> CLN
     GUI --> NG
+    CLN --> CLAUDE
     LIVE --> SEG
     LIVE --> AUD
     LIVE --> STT
@@ -71,6 +75,9 @@ flowchart TB
     CFG -.-> SEG
     CFG -.-> STT
     CFG -.-> FILES
+    CFG -.-> CLN
+    style CLN fill:#f5f0c8
+    style CLAUDE fill:#f5d7d7
     style CLI fill:#d7e6f5
     style GUI fill:#d7e6f5
     style LIVE fill:#d7f5dc
@@ -86,6 +93,7 @@ Dependency rules visible in the code:
 - `segmenter.py` has no dependency on `live.py`, `audio.py` or the GUI. It is pure logic that takes arrays and returns events.
 - `live.py` depends on an `AudioSource` and a `SpeechToText` through their protocols, so tests inject fakes.
 - `files.py` depends on the `FileTranscriber` protocol, not on faster-whisper.
+- `cleaner.py` depends only on `config`. It starts the external `claude` command through `subprocess`, and takes `run` as a parameter so tests inject a fake and never call it. Only `ui/app.py` uses it.
 - Only `ui/app.py` imports NiceGUI. Only `audio.py` imports sounddevice.
 - faster-whisper is imported in three Vox modules: `segmenter.py` (the VAD, inside `silero_vad()`), `transcriber.py` (models), and `audio.py` (decoding a file, inside `FileSource.from_file`). `scripts\bench_models.py` imports it directly.
 
@@ -99,6 +107,7 @@ Dependency rules visible in the code:
 | `transcriber.py` | Loads faster-whisper models on first use (cached), transcribes an array (live) or a file (batch). | `Transcriber`, `Transcription`, `SpeechToText`, `FileTranscriber`, `Cancelled` | `config` |
 | `live.py` | The live engine: control thread, one Whisper worker, two job kinds, events, statistics, WAV recording. | `LiveTranscriber`, `LiveSettings`, `LiveEvent`, `LiveStats` | `config`, `audio`, `segmenter`, `transcriber` |
 | `files.py` | Batch transcription of a file or folder to `.txt`, with skip, rename rule, error counting and cancel. | `transcribe_files()`, `FileBatchResult`, `collect_audio_files()`, `output_names()` | `config`, `transcriber` |
+| `cleaner.py` | Optional correction of the dictated text with `claude -p`: one call, JSON reply, and a per-line guard that keeps only the changes that look like a recognition error. | `clean_lines()`, `is_misrecognition()`, `diff_words()`, `CleanError`, `is_available()`, `claude_path()`, `kill_running()`, `SYSTEM_PROMPT` | `config` |
 | `cli.py` | Command-line interface: `live`, `file`, `devices`, `gui`. Prints events. | `main()`, `build_parser()` | everything above |
 | `ui/app.py` | Single-screen GUI. Module-level state, one global timer, per-page widgets. | `run()`, `main()` | everything above, NiceGUI |
 | `__main__.py` | `python -m vox` entry; calls `cli.main`. | none | `cli` |
@@ -375,14 +384,15 @@ The GUI keeps all shared state at module level, so that it survives page reloads
 | Name | Type | Contents |
 |---|---|---|
 | `_options` | `_Options` | `native` (bool) and `simulate_file`. Set by `run()`. |
-| `_live` | `_Live` | `engine`, event queue, `state` (idle, loading, listening, stopping), `status`, `level`, `started_at`, confirmed `lines`, `provisional`, `provisional_seq`, `info`, `warning`. |
+| `_live` | `_Live` | `engine`, event queue, `state` (idle, loading, listening, stopping), `status`, `level`, `started_at`, confirmed `lines`, `provisional`, `provisional_seq`, `info`, `warning`; for the cleaning: `clean_enabled`, `cleaned`, `cleaned_count`, `cleaning`, `clean_gen`, `clean_on_stop`, `clean_requested`, `lines_at_start`, and the clean event queue `clean_events`. |
 | `_file` | `_FileJob` | Thread, cancel event, event queue, `running`, `progress`, `log_lines`, `log_epoch`, `last_dir`. |
 | `_notes` | list of `_Note` | The last 20 notifications, with increasing ids. |
-| `_transcriber` | `Transcriber` or `None` | One shared model cache, created on first use. |
+| `_transcriber` | `Transcriber` or `None` | One shared model cache, created on first use, under `_transcriber_lock`. |
+| `_warm` | `_Warmup` | `state` (loading, ready, error) and `error` message of the model warm-up that starts with the application (see [8.8](#88-model-warm-up)). |
 
 ### 8.2 Per-page widgets
 
-`_Widgets` holds the widgets of one page load: buttons, labels, the transcript HTML, dialogs, inputs and the last notification id the page has shown (`seen_note`). Each browser page builds its own `_Widgets` in `_build_page`, which also starts `ui.timer(0.1, _page_tick)`. Settings controls (microphone, quality, pause, WAV) and the language toggle belong to the page, so their values are per page.
+`_Widgets` holds the widgets of one page load: buttons, labels, the transcript HTML, dialogs, inputs and the last notification id the page has shown (`seen_note`). Each browser page builds its own `_Widgets` in `_build_page`, which also starts `ui.timer(0.1, _page_tick)`. Settings controls (microphone, quality, pause, WAV) and the language toggle belong to the page, so their values are per page. The cleaning checkbox is the exception: its value is `_live.clean_enabled`, shared by all pages, because a reload or a second tab must not switch on, unseen, a feature that sends the text out. The checkbox calls `_set_clean_enabled` on change, and `_refresh` aligns each page's box to the state.
 
 ### 8.3 Timers and event flow
 
@@ -390,8 +400,10 @@ The GUI keeps all shared state at module level, so that it survives page reloads
 flowchart LR
     E["Engine threads"] --> Q1["Live event queue"]
     FT["File job thread"] --> Q2["File event queue"]
+    CT["Cleaner thread"] --> Q3["Clean event queue"]
     Q1 --> AP["app.timer 0.1 s  apply pending"]
     Q2 --> AP
+    Q3 --> AP
     AP --> ST["Module state _live and _file"]
     AP --> N["Notes list"]
     ST --> PT["Page timer 0.1 s  refresh"]
@@ -400,11 +412,12 @@ flowchart LR
     PT --> NT["ui.notify once per page"]
     style E fill:#d7f5dc
     style FT fill:#f5f0c8
+    style CT fill:#f5f0c8
     style ST fill:#d7e6f5
     style WG fill:#d7e6f5
 ```
 
-- `_apply_pending` (global timer) drains both queues and calls `_apply_live_event` and `_apply_file_event`. It runs with or without open pages.
+- `_apply_pending` (global timer) drains the three queues and calls `_apply_live_event`, `_apply_clean_event` and `_apply_file_event`. After the live events it starts the cleaning if `clean_requested` is set. It runs with or without open pages.
 - `_page_tick` (per page) shows each note whose id is greater than `seen_note`, then calls `_refresh(w)`. Each page therefore shows each notification once.
 - `_refresh` sets every widget from the state. It updates the transcript only when the rendered HTML changes, and scrolls to the end when it does.
 - Transcript text is HTML-escaped before rendering (`test_il_testo_trascritto_e_protetto_dall_html`).
@@ -417,7 +430,7 @@ flowchart LR
 | `loading` event | `loading`, with the model message as status. Ignored when `stopping`. |
 | `ready` event | `listening`; `started_at` is set; status "In ascolto: parla pure." (Listening: go ahead and speak.). Ignored when `stopping`. |
 | "Annulla" (Cancel) or "Ferma" (Stop) | `_stop_live`: state becomes `stopping`; the engine's stop is requested. Status depends on whether loading or listening was active. |
-| `stopped` event | `idle`; level, provisional text and engine reference cleared. |
+| `stopped` event | `idle`; level, provisional text and engine reference cleared. If `clean_on_stop` is set and the recording added sentences (`len(lines) > lines_at_start`), `clean_requested` is set; the global timer then starts the cleaning (see [8.7](#87-text-cleaning)). |
 | `error` event | Notification only; the state is changed by the `stopped` event that follows. |
 | `warning` event | Stored in `warning` and shown as notification. |
 
@@ -430,6 +443,57 @@ Recording and file jobs are mutually exclusive, enforced in four places: the hea
 ### 8.6 Shutdown
 
 `app.on_shutdown` calls `_on_shutdown`: it stops the engine with `wait=True` and a 10 s timeout, and sets the file job's cancel event. The file job thread is a daemon and is not joined.
+
+### 8.7 Text cleaning
+
+Functional rules are in [functional-analysis.md, section 5.12](functional-analysis.md#512-text-cleaning). Implementation:
+
+| Step | Where | What happens |
+|---|---|---|
+| Snapshot | `_start_live` | After the engine starts, `clean_on_stop = clean_enabled and claude available` and `lines_at_start = len(lines)`. The checkbox is disabled during a recording, so the value holds until the stop. |
+| Request | `_apply_live_event`, `stopped` | Sets `clean_requested` only if `clean_on_stop` and the recording added sentences. The status stays "Fermo. Ripulisco il testo..." if an earlier cleaning is still running (Registra then Annulla). The function stays free of side effects, so it can be tested. |
+| Start | `_start_cleaning` (called by `_apply_pending`) | Increments `clean_gen`, copies `lines`, sets `cleaning` and the status, starts the daemon thread `vox-cleaner`. |
+| Call | `cleaner.clean_lines` | Writes the system prompt to a UTF-8 file in a new temporary folder, which is also the working directory (so no project `CLAUDE.md` is read). Runs `claude -p --model haiku --system-prompt-file ... --tools "" --no-session-persistence --setting-sources local --strict-mcp-config --disable-slash-commands --output-format json` through `_run_process`. The text goes to standard input as UTF-8 bytes; nothing non-ASCII is passed as an argument. |
+| Process | `cleaner._run_process` | `Popen` with standard input, output and error on three files in the temporary folder (no pipes), `process.wait(timeout)` and `CREATE_NO_WINDOW` (Windows). On a timeout it calls `_kill_tree` (`taskkill /F /T` on Windows, then `process.kill()`), waits at most 5 s for the process to end, and re-raises `TimeoutExpired`, which `clean_lines` turns into a `CleanError`. The running processes are kept in `_running`. |
+| Shutdown | `_on_shutdown` | Calls `cleaner.kill_running()`, which closes the processes in `_running`, so closing the window during a cleaning does not leave `cmd` and `node` alive. |
+| Reply | `cleaner._parse_reply` | A non-zero exit code is an error (the message, for example "Not logged in", is on stdout). Otherwise the JSON is read: `is_error` or a subtype other than `success` is an error; `result` is split into lines. |
+| Contract and guard | `cleaner.clean_lines`, `_merge_line`, `_merge_block`, `is_misrecognition` | The reply must have as many lines as were sent, or `clean_lines` raises a `CleanError`. For each line, `_merge_line` compares the original and the proposed words with `difflib.SequenceMatcher`; for each differing block it keeps the proposed words only if `is_misrecognition` allows it (rules below), otherwise the original words stay. Removed or added words are never applied. Lines that come out unchanged are returned exactly as sent, spaces included. |
+| Result | `clean_events` | The thread puts `(generation, "done", (lines, count))` or `(generation, "error", message)`. |
+| Apply | `_apply_clean_event` | Ignores a result whose generation is not `clean_gen`. Otherwise clears `cleaning`, restores the status "Fermo." if idle, and stores `cleaned` and `cleaned_count`, or returns a warning. |
+| Reset | `_clear_transcript` | Clears `cleaned`, resets the counts and increments `clean_gen`, so a result still on its way is discarded. |
+| Export | `_export_lines` | `cleaned` + `lines[cleaned_count:]`: the cleaned text, then any sentence added later. Used by Copia and Salva .txt. |
+| Render | `_render_transcript` | With a cleaning applied: the "Originale" block (all `lines`, grey, plus the provisional text), then the "Ripulito" block with only `cleaned`, each line drawn word by word through `cleaner.diff_words(original, corrected)` and the corrected words wrapped in `<mark class="vox-fix">` (the text is HTML-escaped first), then a note with the number of sentences not yet cleaned (`len(lines) - cleaned_count`). The block never shows a sentence that was not cleaned. |
+
+Decisions and limits:
+
+- **`--output-format json`**: an error and a reply cannot be confused. With plain text output, "Not logged in" would be a reply. The exit code is also checked.
+- **`--bare` is not used**: it skips `CLAUDE.md` discovery but, in the tested version (2.1.329), it does not use the login ("Not logged in"). The neutral working folder removes the project `CLAUDE.md` files.
+- **`--setting-sources local`**: checked in 2.1.329 by asking the model which instruction files it had received. With the other flags only, it listed the user-level `CLAUDE.md`; with `local` it answered "NESSUNO", and the call was still authenticated. The user's hooks and plugins come from the same settings, so they are skipped too. It also made the calls faster (the same two hand runs: 6.2 s and 5.3 s before, 3.0 s and 3.0 s after). The meaning of the value may change in other versions of Claude Code.
+- **The guard rules (`is_misrecognition`).** Everything is decided on "clean" words: the core of each word (without leading and trailing punctuation, `_split_token`) must match `_WORD`, letters with apostrophes only, so a digit, a quote or any other sign inside a word refuses the block («1,5» cannot become «15»). `_plain` is a word reduced to lower-case letters without accents; `_accented` keeps the accents. Refused in every case: an interjection (`_INTERJECTIONS`: eh, ah, uhm, ehm...), a number word (`_NUMBER_WORDS`, an exact list of the long ones: «sessanta», «quattordici»... the short ones are protected by the short-word rule), a negative prefix (`_is_negation_pair`), an «h» removed (`_drops_h`), an apostrophe removed, an accent removed unless an apostrophe is added («pò» → «po'»). One word for one word: plain forms equal and accents or apostrophes added; or words of up to three letters (`_SHORT_WORD`) only through `_differ_by_silent_h` («a»/«ha», «lo»/«l'ho»), because «ma»/«a», «cioè»/«io» and «i»/«il» look alike and are different words; or longer words with a `SequenceMatcher` ratio of at least 0.75 (`_MIN_SIMILARITY`), at most one letter of difference in length (`_MAX_LENGTH_DIFF`) and that do not differ only by the final vowel (`_is_inflection`: «avevo»/«aveva», «margine»/«margini»). A different number of words goes to `_is_split_or_join`: no punctuation between the pieces, no one-letter fragment except «a», never two function words (`_FUNCTION_WORDS`) or capitalised words joined, and plain forms equal or a ratio of at least 0.9 (`_MIN_JOIN_SIMILARITY`) with every word having at least half of its letters aligned (`_letters_aligned`). `_graft` puts the corrected letters inside the original word: leading and trailing punctuation come from the original, and the capitalisation pattern of the original is kept (`_case_like`). `_merge_line` compares the words without regard to capitals, so a difference in capitals alone never opens a block. A block that is longer on the model's side is kept as the original (a fragment would be worse). A block that is shorter on the model's side keeps every original word and replaces only the pairs whose plain form is equal (accent corrections), so that no word is duplicated.
+- **Why these rules.** Each one comes from a failure found by testing or by an independent review, not from a guess. With a threshold of 0.6 the pair «tutti»/«utile» passed by chance; a first fallback turned «avvenire» into «venire» and dropped the «a»; a similarity rule for short words let «Cioè,» become «Io» and «ma» become «a»; a join threshold of 0.8 accepted «progetto, no?» → «progetto.». The first review showed whole words removed or added in the join branch («Non contemporaneamente, dico» → «Contemporaneamente dico»), the model's punctuation and capitals carried into the text, «lo ho fatto» becoming «l'ho ho fatto», «Eh» passing as a silent «h», digits and negative prefixes passing by similarity. The second review showed digits with separators changing value («1,5» → «15»), the number branch skipping later rules, accents and «h» being removable, joins through punctuation and one-letter fragments, and changes of person, gender and number («avevo» → «aveva»). A third, scoped check found one more case: when a join and a split are close together, the block has the same number of words on both sides but shifted boundaries, so pairing by position let «ventivo» become «preventivo» and produced `"ilcliente pre preventivo"`; the length rule above closes it. After the second round the design was cut down to a few structural rules instead of more word lists, and the remaining findings were accepted as documented risk. The final rule on endings was measured on the benchmark replies: with and without it the same 31 words were corrected, with it one correct sentence («margine» → «margini») stopped being changed and one real correction («madrea» → «madre») was lost.
+- **Residual risks (documented, not closed).** A similar verb or name with another letter in the middle («perso» → «preso»); two common content words joined into one («garage preventivo»); two adjacent corrections of which one is lost (the diff puts them in one block, and the fallback keeps only accent corrections); a word wrongly split into two non-words; a number written in letters as a compound («ventitré» → «ventisei»), because only the long exact numbers are listed; «perché» → «perchè» (grave for acute); and double spaces or tabs inside a corrected line collapsed into one space. A fuzz of 20,000 random line pairs gave no exception, and the word count changed only through splits and joins.
+- **Benchmark of the real quality.** Scripts and recordings are not in the repository; the method and results are in [functional-analysis.md, section 5.12](functional-analysis.md#512-text-cleaning): 28 reference sentences read by two synthetic voices at two speeds (112 files), transcribed with `tiny`, `base` and `small` (clean and noisy), 105 unique sentences used for `small`. Result with the final guard on one run of `haiku`: 251 wrong words → 219 (13%); with an earlier, slightly looser guard, 20% in two runs of `haiku` and 20% in one of `sonnet`, so a stronger model did not help; 12 lines of speech with fillers, all rewritten by the previous prompt, are changed in 2 lines (the 2 with real errors). Time: about 12 to 16 s per call of 24 lines with `haiku`. The numbers vary between runs.
+- **`--strict-mcp-config`**: avoids starting the user's MCP servers. One measurement of a one-sentence call: 6.4 s without, 4.6 s with.
+- **`claude` is a shim on Windows**: `shutil.which` returns `claude.CMD` (an npm launcher). Standard input and the temporary file carry the text, so the shim does not alter accents. `subprocess.run` is not used for the call: on a timeout it kills only `cmd.exe`, then waits for the pipes held by the `node` child, so the timeout fired only when the child ended (12.1 s instead of 2 s in a control run with a `.cmd` shim). A first replacement, `Popen` with pipes and `communicate`, still failed in two cases found by a review and reproduced: if the child survives the forced kill, leaving the `with Popen` block waits for the pipes; and writing more than about 4 KB to a child that is not reading blocks before the timeout starts (8 to 12 s instead of 2 s). `_run_process` therefore uses files instead of pipes and `wait(timeout)`: it returned after 2.2 s in both controls. A real blocked `claude` request was not tried.
+- **Temporary folder cleanup**: `TemporaryDirectory(..., ignore_cleanup_errors=True)`, because on Windows a surviving child can keep its files locked.
+- **No console window**: `vox-gui` has no console; starting `claude.CMD` would open a black `cmd` window at each cleaning. `CREATE_NO_WINDOW` prevents it. Checked in the tests (the argument passed to `Popen`), not on screen.
+- **Whole text, once**: the model sees all the sentences, which helps to spell a name always the same way. The wait grows with the text; it was measured only with calls of up to 24 lines.
+- **Lines are paired one to one**: the contract needs the same number of lines, so `cleaned[i]` is the corrected `lines[i]`. If the model merges or drops a line, the whole reply is discarded.
+
+### 8.8 Model warm-up
+
+| Item | Detail |
+|---|---|
+| State | Module-level `_warm` (`_Warmup`): `state` is `loading` (the default), `ready` or `error`, and `error` holds a message for the timer. |
+| Start | `run()` registers `app.on_startup(_start_warmup)`, which starts the daemon thread `vox-warmup`. `on_startup` runs only in the server process, not in the child process of the native window. |
+| Work | `_warm_up` calls `_get_transcriber().ensure_loaded(name)` for each model in `config.LIVE_QUALITY` (`base`, `small`) and `silero_vad()`. On an exception it sets `error` and then `state = "error"`. |
+| Shared cache | `_get_transcriber` takes `_transcriber_lock`: the warm-up and a file job can call it at the same time, and without the lock they could build two `Transcriber` objects and load the models twice (`test_due_chiamate_insieme_creano_un_solo_transcriber`). |
+| Button | `_record_button(state, file_job_running, warm_state)` returns text, icon, colour and enabled flag: while idle and `loading` it is `Preparo...`, grey, disabled; with `error` it is enabled. `_refresh` uses it, and `_build_record_bar` uses it too, so that the button is **created** in the right state. Starting from "Registra" enabled and blocking it at the first tick (0.1 s later) left an instant in which a press was accepted by the page and refused by the server (seen in a browser check). |
+| Guard | `_start_live` refuses to start while `state == "loading"`, with a warning, for a page that is behind. |
+| Error | `_apply_pending` shows `error` once as a warning and clears it. |
+| Status | While idle and loading, `_refresh` shows `_STATUS_WARMING` instead of `_live.status`. The text is kept short so that it fits on one line and the layout does not move. |
+
+Measured on the test computer, one run per step: import of `faster_whisper` 0.29 s, model `base` 1.14 s, model `small` 1.78 s, VAD 0.09 s, about 3.3 s in total; with the models in memory, from Registra to the `ready` event 0.01 to 0.12 s depending on the microphone. In a browser (headless Edge) on a freshly started server: button blocked about 2.4 s, then enabled; 0.34 s from the click to "Ferma" and "In ascolto" (including the polling); the whole flow up to the cleaned text worked (see section 8.7).
 
 ## 9. File batch pipeline
 
@@ -519,6 +583,14 @@ Functions:
 | `ui/app.py` | Device default key | -1 | "Predefinito di sistema" (System default). |
 | `ui/app.py` | Settings ranges | pause 250 to 3000 ms, step 50, default 700 | Settings dialog. |
 | `ui/app.py` | File log size | 500 lines | `ui.log(max_lines=500)`. |
+| `config.py` | `CLEAN_MODEL` | `haiku` | Model alias passed to `claude --model`. |
+| `config.py` | `CLEAN_TIMEOUT_S` | 300.0 | Time limit of one `claude -p` call. |
+| `cleaner.py` | `_DRAIN_TIMEOUT_S` | 5.0 | Wait for the process to end after the forced kill. |
+| `cleaner.py` | `_MIN_SIMILARITY` | 0.75 | Minimum letter similarity of a replaced word. See section 8.7. |
+| `cleaner.py` | `_SHORT_WORD` | 3 | Words up to this length are corrected only by accent or silent «h». |
+| `cleaner.py` | `_INTERJECTIONS`, `_NEGATION_PREFIXES`, `_NUMBER_WORDS`, `_FUNCTION_WORDS`, `_WORD` | word lists and a pattern | Words that the guard never lets the model change by similarity: fillers, negation prefixes, long numbers; the function words that are never joined into one; and the pattern of a clean word. |
+| `cleaner.py` | `_MIN_JOIN_SIMILARITY` | 0.9 | Minimum similarity for a word split or joined. |
+| `cleaner.py` | `_MAX_LENGTH_DIFF` | 1 | Largest difference in letters between a word and its replacement. |
 
 ### 10.3 Segmenter defaults
 
@@ -633,23 +705,25 @@ To turn this into a measurement, the same audio file would be run through both p
 
 The test suite runs without models and without a microphone. The VAD is a fake that decides from amplitude (`tests\conftest.py`), and the speech-to-text component is a fake. `test_vad.py` is the only file that uses the real VAD model, shipped inside faster-whisper, so no download is needed.
 
-Counts come from reading the test files and match the latest pytest run (73 passed).
+Counts come from reading the test files and match the latest pytest run (266 passed).
 
 | File | Functions | Cases | What is covered |
 |---|---|---|---|
+| `test_cleaner.py` | 51 | 162 | A fake `run` replaces `claude`: empty text does not call it and blank lines keep their place; wrong words corrected line by line; a line without errors comes back identical, spaces included; blank lines do not shift the others; accents travel as UTF-8 both ways (standard input and prompt file); the prompt asks only for corrections of misrecognized words and for leaving fillers, repetitions and false starts; the command has no tools, no user settings (`--setting-sources local`), runs in a temporary folder, asks for JSON, and the text is not an argument; the model can be chosen; `claude` not found; an error exit code shows its message, from standard error if standard output is empty; timeout; process cannot start; an unreadable or malformed reply (one parametrized test, 6 cases); `is_error` and a non-success subtype are not taken as text; a list of events counts its last item. Contract and guard: a reply with fewer or more lines is discarded; a comment from the model in place of the line does not pass; `is_misrecognition` accepts 14 recognition errors and refuses 19 pairs (synonyms, rewrites, removals, capitals or punctuation only, short words that only look alike); fillers, repetitions and false starts stay; a synonym leaves the original word; added words are ignored; a correction next to a rewrite is kept; a split word is corrected without losing a piece; an addition in a block never leaves a fragment; «Cioè» never becomes «Io» and «ma» never «a». The guard against changes of meaning, from the first review (19 cases: a negation removed or added, a duplicated word, a filler with a silent «h», two real words joined, digits, number words, negative prefixes) and from the second (digits with separators, common words that used to skip the rules, accents, apostrophes and «h» removed, joins through punctuation, one-letter fragments, signs inside words: 36 cases); the correction keeps the punctuation and the capitalisation pattern of the original (7 and 4 cases); an apostrophe added is a correction and an apostrophe removed is not (4 cases); a change of the final vowel only is refused (7 cases) while real hearing errors are accepted (7 cases); `diff_words` marks only the corrected words; shifted word boundaries (a join and a split close together) leave the line unchanged (4 cases) and a word cannot change by more than one letter in length; the corrections lost on purpose are pinned by a test; the spaces at the edges of a corrected line are kept; lines swapped by the model do not produce a change of meaning. `_run_process`: no console window and no pipes (input, output and error are files); a timeout kills the tree and reports the call's timeout; a process that survives the forced kill does not block; a real process carries UTF-8 bytes; a 200 KB input to a child that does not read does not defeat the timeout; `kill_running` closes a call in progress; and, on Windows only, a real `.cmd` shim whose child never ends is closed at the timeout and the child is gone, and a child that survives the kill (simulated by closing only `cmd.exe`) does not block the function. |
 | `test_cli.py` | 5 | 9 | Default values of `live`; `file` arguments; invalid arguments are rejected: an unknown language, an unknown model, or no command (one parametrized test with 3 cases); `--silence-ms` rejects 0, a negative number and a non-number with a usage error and exit code 2 (3 cases), and accepts a valid value. |
 | `test_config.py` | 4 | 4 | Quality levels point to existing models; default quality matches default models; output folder from `VOX_OUTPUT`; default folder name. |
 | `test_files.py` | 12 | 12 | Single file with any extension; folder filter and order; parameters passed to the transcriber; skip unless overwrite; name collisions; one failing file does not stop others; write error does not stop batch; clear error for an uncreatable output folder; empty text creates no file; cancel keeps finished files; progress reaches 1; missing path and empty folder. |
 | `test_live.py` | 15 | 15 | Event sequence and models used; a provisional never follows its own final; auto language follows the last sentence; a model error does not stop later sentences; backlog warning; Stop still transcribes the sentence in progress; a source that will not open gives an error and stops; `stopped` arrives even if source shutdown fails; Stop during model loading; no-audio warning; overflow warning; WAV recording; statistics; invalid language rejected; level events. |
 | `test_segmenter.py` | 16 | 20 | Silence produces nothing; one sentence gives start, provisionals and final; provisional grows with the sentence; uncertain zone does not cause empty provisionals; short noise discarded; two sentences separated by a long pause; short pause does not split; custom pause threshold; long sentence closes with the shorter pause; forced cut at the hard limit; flush closes an open sentence; result does not depend on block size; reset starts from zero; wrong VAD output length raises; non-mono input rejected; incoherent configuration rejected (one parametrized test with 5 cases). |
-| `test_ui_state.py` | 10 | 10 | Timer is zero if listening never started; timer counts only while listening or stopping; clock format; `ready` sets listening; late events after Stop do not re-enable the button; a final replaces its provisional; the next sentence's provisional stays; `stopped` returns to idle; transcript is HTML-escaped; placeholder when empty. |
+| `test_ui_state.py` | 41 | 41 | Timer is zero if listening never started; timer counts only while listening or stopping; clock format; `ready` sets listening; late events after Stop do not re-enable the button; a final replaces its provisional; the next sentence's provisional stays; `stopped` returns to idle; transcript is HTML-escaped; placeholder when empty. Cleaning: `stopped` requests it only with the option on and new sentences; a successful cleaning shows the cleaned block; a failed one keeps the original and warns; an unexpected error is reported, not lost in the thread; an old result is discarded; Pulisci discards a result on its way; Copia and Salva use the cleaned text and keep later sentences; the original is grey above and the cleaned text below, HTML-escaped; the provisional text stays in the original block; the "Ripulito" block never shows a sentence that was not cleaned, and says how many are missing (singular and plural); the corrected words are marked and the others are not, nothing is marked when nothing changed, and the marked text is HTML-escaped; `_apply_pending` links stop, cleaning and result; Registra during a cleaning (the result arrives while listening); a second Ferma discards the first cleaning; Pulisci during a recording does not block the cleaning at the next Ferma; Annulla after a Registra keeps the "cleaning" status; the checkbox choice lives in the state, not in the page; shutting down closes the running cleanings. Model warm-up: Registra is disabled while the models load, enabled when ready, and enabled when the loading failed; the other states of the button do not depend on the warm-up; the warm-up loads `base` and `small` and the VAD and then marks ready; a failed warm-up unblocks the button and warns once; the warm-up starts at application start (`run` registers it); two simultaneous calls to `_get_transcriber` build one `Transcriber`. The `live` fixture replaces `clean_lines` with a function that fails, so no test can start the real `claude`. |
 | `test_vad.py` | 3 | 3 | The VAD wrapper does not change its input; one probability per window in [0, 1]; silence is not speech. |
-| **Total** | **65** | **73** | |
+| **Total** | **147** | **266** | |
 
 Test gaps:
 
 - No test uses a real microphone, a real Whisper model, or a real audio file in the suite.
-- The GUI is tested only at the state-logic level (`test_ui_state.py`). Widgets, dialogs and layout are not in the suite.
+- The GUI is tested only at the state-logic level (`test_ui_state.py`). Widgets, dialogs and layout are not in the suite. The blocked button, the click, the listening state and the two-colour display (original grey on top, cleaned text in blue below) were seen in a real browser: headless Edge driven through DevTools against a freshly started server, with a synthetic voice in place of the microphone, plus screenshots. That script is not in the repository. The settings dialog was not opened in that check, and the native window (pywebview) was not driven: only started and seen open.
+- The real `claude -p` call is not in the suite (it needs the network and a login). It was run by hand from Python on Windows with six invented sentences, and in a simulated recording with a synthetic Italian voice and the real Whisper models. Those scripts are not in the repository.
 - The browser end-to-end session, the native window launch check and the microphone probe were manual steps. Their scripts are not in the repository; only their results are recorded, in [section 12](#12-performance-measurements) and in the README.
 - Concurrency is tested through the live engine with fakes and simulated timing; there is no load test.
 
@@ -661,6 +735,8 @@ Setup (from the README, same commands):
 py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
+
+The environment is bound to the folder path: `pyvenv.cfg`, the editable-install file and the launchers record it. After a rename or move of the folder, the commands above must be run again (see [README.md, section 8](README.md#8-install-run-and-test)). Without that, `vox.exe` and `vox-gui.exe` exit silently and `import vox` fails; `PYTHONPATH=src` with the environment's `python.exe` is a stopgap.
 
 Run:
 

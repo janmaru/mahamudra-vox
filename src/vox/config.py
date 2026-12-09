@@ -29,6 +29,11 @@ LIVE_QUALITY: dict[str, tuple[str, str]] = {"balanced": ("base", "small"), "fast
 FILE_QUALITY: dict[str, str] = {"fast": "base", "balanced": "small", "high": "medium"}
 DEFAULT_QUALITY = "balanced"
 
+# Pulizia del testo con `claude -p` (vedi vox.cleaner): modello (alias di Claude Code) e
+# tempo massimo di una chiamata. Misurato: 6 frasi brevi in circa 3 s (una sola esecuzione).
+CLEAN_MODEL = "haiku"
+CLEAN_TIMEOUT_S = 300.0
+
 # Estensioni cercate quando si sceglie una cartella (un file singolo vale sempre).
 AUDIO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".wma"})
 

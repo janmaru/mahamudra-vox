@@ -22,14 +22,15 @@ This document is the entry point. It describes the project, records what was don
 |---|---|
 | Live dictation | Records from a microphone. Provisional text appears while speaking; final text replaces it after a pause. |
 | File transcription | One audio file or a folder; one `.txt` per audio file. |
+| Text cleaning | Optional, on by default. At the end of each recording the text is passed to `claude -p`, which corrects only the words the recognition got wrong (homophones, accents, split or joined words); nothing is removed or rewritten, fillers and repetitions stay. The original stays visible above the corrected text. |
 | Languages | Italian, English, or automatic detection (`auto`). |
 | Interfaces | A single-screen desktop window (NiceGUI, native window or browser mode) and a command-line tool. |
-| Processing | Local. Vox's own code makes no network calls; faster-whisper downloads a model from Hugging Face the first time it is used. |
+| Processing | Recognition is local. Vox's own code makes no network calls, with one exception: the optional text cleaning sends the transcribed text (never the audio) to Anthropic through the `claude` command. It is on by default and can be switched off in Settings. faster-whisper downloads a model from Hugging Face the first time it is used. |
 | Package | Python package `vox`, source in `src\vox`. Commands: `vox` (CLI) and `vox-gui` (window). Python 3.12 or later. |
 
 The UI shows the name "Vox" and the subtitle "Voice to text". The UI text is in Italian only.
 
-The project folder is still named `vToTx`. It was kept on purpose: renaming it would break the virtual environment.
+The project folder was named `vToTx` and is now `vox`. The rename broke the virtual environment, as had been expected: the editable install and the launchers `vox.exe` and `vox-gui.exe` keep the path they were created in. After moving or renaming the folder, the virtual environment must be recreated (see [section 8](#8-install-run-and-test)).
 
 ## 2. Origin
 
@@ -189,9 +190,21 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
+The virtual environment is tied to the folder path. If the project folder is renamed or moved, the editable install (`__editable__.vox-0.1.0.pth`) and the launchers in `.venv\Scripts` still point to the old path. Symptoms seen: `vox.exe` and `vox-gui.exe` exit at once with no window and no message, and `python -m vox.cli` fails with `No module named 'vox'`. The fix is to recreate the virtual environment with the two commands above, from the new folder (it needs the network: the packages are downloaded again). Until then, the application can be started from the sources, without touching the environment:
+
+```powershell
+$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m vox.cli gui
+```
+
 No ffmpeg or Docker is needed: faster-whisper decodes audio with PyAV, which bundles FFmpeg libraries. The first use of each model downloads it from Hugging Face into the user cache (`tiny` 75 MB, `base` 141 MB, `small` 464 MB, as measured).
 
-Run:
+Activate the virtual environment and start the window in one command (PowerShell, from the project folder). The activation lasts for that PowerShell window; after it, `vox` and `vox-gui` need no path:
+
+```powershell
+.\.venv\Scripts\Activate.ps1; vox-gui
+```
+
+Run, with the full paths (no activation needed):
 
 ```powershell
 .\.venv\Scripts\vox-gui.exe                  # window; same as: vox gui
