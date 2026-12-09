@@ -81,7 +81,7 @@ Colour key: blue = analysis and planning, yellow = measurement, green = built, p
 
 | Decision | Reason |
 |---|---|
-| Standalone project, no Docker | `ai_tools` had no microphone capture and no live mode, and its only path was the Docker service. |
+| Standalone project, no Docker | `ai_tools` had no microphone capture and no live mode, and its only path was the Docker service. Performance considerations are in [technical-analysis.md, section 12.4](technical-analysis.md#124-docker-versus-in-process-reasoning-not-measured); they are reasoning, not measurements. |
 | faster-whisper (CTranslate2) in-process | Runs locally from Python; no container. |
 | Two text levels: provisional and final | Dictation systems show unconfirmed text while speaking and confirm it later (reference apps in [functional-analysis.md](functional-analysis.md#9-reference-apps)). |
 | Provisional `base` (beam 1), final `small` (beam 5) | Benchmark (Italian / English): `base` beam 1 on a 4 s window, 0.62 s / 0.56 s; `small` beam 5 on a 10 s window, 2.83 s / 2.00 s. One sample showed `small` misheard a word on a 4 s window and get it right on 10 s, which is why the final pass corrects the provisional one. |

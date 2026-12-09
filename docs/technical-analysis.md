@@ -611,6 +611,24 @@ Recorded audio fed at real-time pace through `vox live --from-file`. Provisional
 
 Ten seconds of ambient noise, no speech: ready in 3.3 s; 84 level readings with average 0.22 and maximum 0.32; 0 dropped blocks; no spurious sentences; stop in 0.1 s. This verifies that the stream opens and the level path runs. It does not verify recognition quality.
 
+### 12.4 Docker versus in-process (reasoning, not measured)
+
+Vox runs faster-whisper inside its own process. The tool it came from, `ai_tools` `audio_text`, sent each file to a Docker container with an HTTP POST (see [README.md, section 2](README.md#2-origin)). No measurement compares the two paths in this repository. The table below is technical reasoning about a Linux container on Windows (Docker Desktop with WSL2); it is not a result.
+
+| Aspect | In-process (Vox) | Docker container (expected) |
+|---|---|---|
+| Model compute | Direct on the host CPU | Close to the same: CPU-bound work in a WSL2 virtual machine is expected to lose little |
+| Resources | All logical threads and RAM; `cpu_threads` is `min(8, logical cores)` | CPU and memory available to the container depend on the WSL2 and Docker configuration and need to be set |
+| Start | Load the model in the process (0.8 to 1.7 s from cache, see [12.1](#121-per-call-decode-time)) | Container start plus model load, unless the container is kept running |
+| Each request | A function call in memory | The audio goes over HTTP: copy and serialisation. Small for one file, relevant for live |
+| Files on disk | Read directly | Slower if the files sit in a folder mounted from Windows |
+| Live from the microphone | Capture, VAD and both models in one process | No straightforward access to the Windows microphone from a Linux container. A local capture part would still be needed |
+| Concurrency | One Whisper worker; final text has priority over provisional | `ai_tools` handled one request at a time and had no live mode |
+
+Why this matters for live text: the provisional update runs about every 1 s and takes about 0.75 s to decode ([12.2](#122-live-simulation-with-real-models)). That margin is already narrow, so an HTTP round trip with the audio for every update would reduce it. This was not tried.
+
+To turn this into a measurement, the same audio file would be run through both paths with the same model (`base` and `small`), recording start time, time per request and CPU use. This needs the image `onerahmet/openai-whisper-asr-webservice` and Docker running; it has not been done. The engine inside that image was not checked, so a comparison at equal model and beam size would also need that verified.
+
 ## 13. Testing strategy
 
 The test suite runs without models and without a microphone. The VAD is a fake that decides from amplitude (`tests\conftest.py`), and the speech-to-text component is a fake. `test_vad.py` is the only file that uses the real VAD model, shipped inside faster-whisper, so no download is needed.
@@ -684,6 +702,7 @@ There is no packaging step, installer or executable build.
 | 8 | Two languages in one sentence | One language per sentence. |
 | 9 | A listening error loses the sentence in progress | `_run` does not call `flush` after an exception in `_listen`. |
 | 10 | First model download cannot be interrupted | `_load_models` calls `ensure_loaded` synchronously; the stop flag is only checked between models. |
+| 11 | Performance of Docker versus in-process | Reasoned only, never measured; see [section 12.4](#124-docker-versus-in-process-reasoning-not-measured). |
 
 ### 15.2 Code observations
 
