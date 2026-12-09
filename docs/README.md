@@ -115,6 +115,8 @@ Colour key: blue = analysis and planning, yellow = measurement, green = built, p
 | 13 | CLI `file` reloaded the model for each file after a failed download; Ctrl+C during download was not handled. | Model is loaded once before the loop; Ctrl+C handled. |
 | 14 | The timer showed OS uptime when Cancel was pressed during model loading. | Elapsed time is zero when listening never started. Covered by tests. |
 | 15 | Model download had to work with no console streams (`stdout` and `stderr` are `None`, as with `pythonw`). | Verified with `pythonw` and an empty Hugging Face cache (`tiny`, 75 MB). |
+| 16 | `vox live --silence-ms 0` (or a negative value) reached the engine and ended in a traceback. Found by the documentation review. | The option is validated when the command line is parsed: a clear usage error and exit code 2. Covered by tests. |
+| 17 | Save in the native window did nothing, silently, if the window object was not available. | A warning is shown: "Impossibile aprire la finestra di salvataggio. Riprova, oppure usa Copia." |
 | - | NiceGUI minimum set to 4.1 because the code uses `app.timer`. | Only 4.1.0 was tested. |
 
 ## 6. Results and measurements
@@ -161,7 +163,7 @@ Snapshot as of **2026-12-09**.
 - Microphone: 10 s ambient-noise probe (stream opens, levels read, no dropped blocks, stop in 0.1 s).
 - Two independent code reviews plus a third review, with findings fixed.
 - Model download with `pythonw` and an empty cache (`tiny`).
-- Tests: 69 test cases (63 test functions; two are parametrized, with 3 and 5 cases). The last run, on 2026-12-09, gave **69 passed**.
+- Tests: 73 test cases (65 test functions; three are parametrized, with 3, 3 and 5 cases). The last run gave **73 passed**.
 
 **Not verified** (these are stated as open in [functional-analysis.md](functional-analysis.md#8-limitations-and-open-points) and [technical-analysis.md](technical-analysis.md#15-known-issues-and-open-points)):
 

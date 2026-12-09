@@ -25,6 +25,17 @@ def _model_arg(value: str) -> str:
     return value
 
 
+def _positive_int_arg(value: str) -> int:
+    """Intero maggiore di zero: come il motore, che rifiuta una pausa nulla o negativa."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} non è un numero intero") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError("deve essere maggiore di 0")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vox", description="Vox: voice to text.")
     parser.add_argument("--version", action="version", version=f"vox {__version__}")
@@ -36,7 +47,8 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument("--device", "-d", type=int, default=None, help="indice del microfono (vedi `vox devices`)")
     live.add_argument("--provisional-model", type=_model_arg, default=config.DEFAULT_PROVISIONAL_MODEL)
     live.add_argument("--final-model", type=_model_arg, default=config.DEFAULT_FINAL_MODEL)
-    live.add_argument("--silence-ms", type=int, default=700, help="pausa che chiude una frase (default: 700)")
+    live.add_argument("--silence-ms", type=_positive_int_arg, default=700,
+                      help="pausa che chiude una frase, in ms, maggiore di 0 (default: 700)")
     live.add_argument("--wav", type=Path, default=None, help="salva anche l'audio ascoltato in questo file WAV")
     live.add_argument("--plain", action="store_true", help="solo le frasi definitive, senza riga provvisoria")
     live.add_argument("--from-file", type=Path, default=None, help="prova: usa questo file al posto del microfono")

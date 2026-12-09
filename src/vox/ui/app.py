@@ -1,7 +1,7 @@
 """Interfaccia grafica di Vox: una sola schermata.
 
     ┌ Vox · Voice to text ─────────────── [Da file audio] [Impostazioni] ┐
-    │ [Registra]  00:12  ▮▮▮▮▯▯  In ascolto           [IT | EN | Auto]    │
+    │ [Registra]  00:12  ▮▮▮▮▯▯  In ascolto   [Italiano | English | Auto] │
     │ Testo                         [Salva .txt] [Copia] [Pulisci]        │
     │ ┌─────────────────────────────────────────────────────────────────┐ │
     │ │ testo trascritto: definitivo in nero, provvisorio in grigio     │ │
@@ -344,7 +344,8 @@ async def _save_transcript() -> None:
     import webview
 
     window = app.native.main_window
-    if window is None:
+    if window is None:   # finestra non ancora pronta o già chiusa: meglio dirlo che non fare nulla
+        ui.notify("Impossibile aprire la finestra di salvataggio. Riprova, oppure usa Copia.", type="warning")
         return
     selected = await window.create_file_dialog(
         webview.FileDialog.SAVE, directory=str(_existing_dir(config.output_dir())),

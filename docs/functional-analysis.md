@@ -397,7 +397,7 @@ Notifications (toasts) and warnings appear in the window; in the command line th
 
 ### 8.3 Open points: not verified
 
-The fact sheet lists these items as not verified. They are repeated here because each has a functional effect.
+These items were not verified during development. They are listed here because each has a functional effect.
 
 | # | Open point | Functional effect |
 |---|---|---|

@@ -259,7 +259,7 @@ Each job records `requested_at` (`time.monotonic()`) when the segmenter's event 
 - `decode_s` is the time spent in `transcribe_array` alone.
 - `audio_s` is the length of the audio sent to the model.
 
-> **Note**: The simulation column "Pause to final text" (in [section 12](#12-performance-measurements)) is the average of `latency_s`. The CLI summary prints the same value as "dalla pausa al testo" (from the pause to the text). Because `latency_s` starts after the silence limit, the full time from the last spoken word is this value plus that silence limit (700 ms by default), which is how the fact sheet states it.
+> **Note**: The simulation column "Pause to final text" (in [section 12](#12-performance-measurements)) is the average of `latency_s`. The CLI summary prints the same value as "dalla pausa al testo" (from the pause to the text). Because `latency_s` starts after the silence limit, the full time from the last spoken word is this value plus that silence limit (700 ms by default), as the README states.
 
 ## 6. Segmentation algorithm
 
@@ -559,7 +559,7 @@ From `pyproject.toml` (requires Python 3.12 or later):
 |---|---|---|---|
 | faster-whisper | `>=1.2.1,<1.3` | The upper bound protects `faster_whisper.vad.get_vad_model()`, which is not a documented API. | 1.2.1 |
 | av | `>=11,<19` | faster-whisper 1.2.1 declares `av>=11` without an upper bound, but with av 19 `decode_audio()` fails (`TypeError` on `metadata_errors`). | 18.1.1 |
-| numpy | `>=2.0` | Minimum version only. The reason is not recorded in `pyproject.toml` or the fact sheet. | 2.5.5 |
+| numpy | `>=2.0` | Minimum version only. The reason is not recorded in `pyproject.toml`. | 2.5.5 |
 | sounddevice | `>=0.5` | Minimum version only; microphone input through PortAudio. No reason recorded for the floor. | 0.5.6 |
 | nicegui | `>=4.1` | Minimum set because the GUI uses `app.timer` and `ui.run(root, ...)` (`pyproject.toml` comment). Only 4.1.0 was tested. No upper bound. | 4.1.0 |
 | pywebview | `>=6.2` | Minimum version only; native window engine. Only 6.2.1 is recorded as tested. No upper bound. | 6.2.1 |
@@ -615,24 +615,24 @@ Ten seconds of ambient noise, no speech: ready in 3.3 s; 84 level readings with 
 
 The test suite runs without models and without a microphone. The VAD is a fake that decides from amplitude (`tests\conftest.py`), and the speech-to-text component is a fake. `test_vad.py` is the only file that uses the real VAD model, shipped inside faster-whisper, so no download is needed.
 
-Counts come from reading the test files and match the pytest run of 2026-12-09 (69 passed).
+Counts come from reading the test files and match the latest pytest run (73 passed).
 
 | File | Functions | Cases | What is covered |
 |---|---|---|---|
-| `test_cli.py` | 3 | 5 | Default values of `live`; `file` arguments; invalid arguments are rejected: an unknown language, an unknown model, or no command (one parametrized test with 3 cases). |
+| `test_cli.py` | 5 | 9 | Default values of `live`; `file` arguments; invalid arguments are rejected: an unknown language, an unknown model, or no command (one parametrized test with 3 cases); `--silence-ms` rejects 0, a negative number and a non-number with a usage error and exit code 2 (3 cases), and accepts a valid value. |
 | `test_config.py` | 4 | 4 | Quality levels point to existing models; default quality matches default models; output folder from `VOX_OUTPUT`; default folder name. |
 | `test_files.py` | 12 | 12 | Single file with any extension; folder filter and order; parameters passed to the transcriber; skip unless overwrite; name collisions; one failing file does not stop others; write error does not stop batch; clear error for an uncreatable output folder; empty text creates no file; cancel keeps finished files; progress reaches 1; missing path and empty folder. |
 | `test_live.py` | 15 | 15 | Event sequence and models used; a provisional never follows its own final; auto language follows the last sentence; a model error does not stop later sentences; backlog warning; Stop still transcribes the sentence in progress; a source that will not open gives an error and stops; `stopped` arrives even if source shutdown fails; Stop during model loading; no-audio warning; overflow warning; WAV recording; statistics; invalid language rejected; level events. |
 | `test_segmenter.py` | 16 | 20 | Silence produces nothing; one sentence gives start, provisionals and final; provisional grows with the sentence; uncertain zone does not cause empty provisionals; short noise discarded; two sentences separated by a long pause; short pause does not split; custom pause threshold; long sentence closes with the shorter pause; forced cut at the hard limit; flush closes an open sentence; result does not depend on block size; reset starts from zero; wrong VAD output length raises; non-mono input rejected; incoherent configuration rejected (one parametrized test with 5 cases). |
 | `test_ui_state.py` | 10 | 10 | Timer is zero if listening never started; timer counts only while listening or stopping; clock format; `ready` sets listening; late events after Stop do not re-enable the button; a final replaces its provisional; the next sentence's provisional stays; `stopped` returns to idle; transcript is HTML-escaped; placeholder when empty. |
 | `test_vad.py` | 3 | 3 | The VAD wrapper does not change its input; one probability per window in [0, 1]; silence is not speech. |
-| **Total** | **63** | **69** | |
+| **Total** | **65** | **73** | |
 
-Test gaps, from the code and the fact sheet:
+Test gaps:
 
 - No test uses a real microphone, a real Whisper model, or a real audio file in the suite.
 - The GUI is tested only at the state-logic level (`test_ui_state.py`). Widgets, dialogs and layout are not in the suite.
-- The browser end-to-end session, the native window launch check and the microphone probe were manual steps. Their scripts are not in the repository; only their results are recorded in the fact sheet and in [section 12](#12-performance-measurements).
+- The browser end-to-end session, the native window launch check and the microphone probe were manual steps. Their scripts are not in the repository; only their results are recorded, in [section 12](#12-performance-measurements) and in the README.
 - Concurrency is tested through the live engine with fakes and simulated timing; there is no load test.
 
 ## 14. Build and run
@@ -670,7 +670,7 @@ There is no packaging step, installer or executable build.
 
 ## 15. Known issues and open points
 
-### 15.1 Not verified (from the fact sheet)
+### 15.1 Not verified
 
 | # | Item | Technical note |
 |---|---|---|
@@ -689,18 +689,14 @@ There is no packaging step, installer or executable build.
 
 | # | Observation | Impact |
 |---|---|---|
-| A | The module docstring of `ui/app.py` shows the language toggle as "IT \| EN \| Auto". The code's labels are "Italiano", "English", "Auto". | Documentation only; the code is correct. |
-| B | `speech` events are emitted but neither the GUI nor the CLI uses them. | None for users. |
-| C | `nicegui` and `pywebview` have no upper bound in `pyproject.toml`. Only NiceGUI 4.1.0 and pywebview 6.2.1 were tested. | A future major release could break the GUI. |
-| D | Name collisions are checked within one batch only. Running `a.mp3` and then `a.wav` in separate batches leaves the second one skipped as "already transcribed". | Silent skip of a file. |
-| E | The CLI option `--silence-ms` is not range-checked. `SegmenterConfig` rejects a value of zero or less with `ValueError`, and `_cmd_live` builds it outside any `try`. | From code reading only; not run. A bad value likely ends the command with a traceback. |
-| F | `files.py` counts a file with no recognised text as an error, but logs it at warning level. The fact sheet describes it as an error. | Consistent with the code: counted as an error, logged as a warning. |
-| G | `Transcriber` has no lock around `transcribe_array` or `transcribe_file`. The GUI shares one instance between live and file work. Safety depends on the one-activity rule in the GUI. | Not safe to call concurrently by design. |
-| H | Video containers (for example `.mp4`) are not in the folder filter. Their decoding through PyAV was not tested. | Folder mode skips them; single-file mode accepts any extension. |
-| I | Save in the native window does nothing silently if `app.native.main_window` is `None`. | No feedback in that case. |
-| J | `latency_s` starts at dispatch, after the silence limit; see [section 5.5](#55-timing-fields). | Read the full time from the last spoken word as the recorded "pause to final text" value plus the silence limit. |
-| K | Browser mode has no authentication. Any local program that can reach the port can use the microphone through the page. | Bound to `127.0.0.1`, which limits access to this computer. |
-| L | Sentence numbers are kept by the engine; "Pulisci" (Clear) clears the text but not the numbering, so the information line keeps counting. | Cosmetic. |
+| A | `speech` events are emitted but neither the GUI nor the CLI uses them. | None for users. |
+| B | `nicegui` and `pywebview` have no upper bound in `pyproject.toml`. Only NiceGUI 4.1.0 and pywebview 6.2.1 were tested. | A future major release could break the GUI. |
+| C | Name collisions are checked within one batch only. Running `a.mp3` and then `a.wav` in separate batches leaves the second one skipped as "already transcribed". | Silent skip of a file. |
+| D | `Transcriber` has no lock around `transcribe_array` or `transcribe_file`. The GUI shares one instance between live and file work. Safety depends on the one-activity rule in the GUI. | Not safe to call concurrently by design. |
+| E | Video containers (for example `.mp4`) are not in the folder filter. Their decoding through PyAV was not tested. | Folder mode skips them; single-file mode accepts any extension. |
+| F | `latency_s` starts at dispatch, after the silence limit; see [section 5.5](#55-timing-fields). | Read the full time from the last spoken word as the recorded "pause to final text" value plus the silence limit. |
+| G | Browser mode has no authentication. Any local program that can reach the port can use the microphone through the page. | Bound to `127.0.0.1`, which limits access to this computer. |
+| H | Sentence numbers are kept by the engine; "Pulisci" (Clear) clears the text but not the numbering, so the information line keeps counting. | Cosmetic. |
 
 ## 16. Extension points
 
