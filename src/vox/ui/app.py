@@ -2,7 +2,7 @@
 
     ┌ Vox · Voice to text ─────────────── [Da file audio] [Impostazioni] ┐
     │ [Registra]  00:12  ▮▮▮▮▯▯  In ascolto   [Italiano | English | Auto] │
-    │ Testo                         [Salva .txt] [Copia] [Pulisci]        │
+    │ Testo               [Modifica] [Salva .txt] [Copia] [Pulisci]       │
     │ ┌─────────────────────────────────────────────────────────────────┐ │
     │ │ testo trascritto: definitivo in nero, provvisorio in grigio     │ │
     │ └─────────────────────────────────────────────────────────────────┘ │
@@ -15,6 +15,9 @@ qualunque ne sia l'altezza: nessun pulsante finisce fuori vista.
 Alla fine di ogni registrazione (se la casella delle Impostazioni è accesa) il testo viene
 ripulito con `claude -p` (vox.cleaner): l'originale resta in alto, in grigio, e sotto compare
 il testo ripulito in un altro colore. Copia e Salva .txt usano il ripulito, dove c'è.
+
+Modifica (a registrazione ferma) sostituisce il blocco con un'area di testo: Applica rende quel testo
+quello definitivo, e da lì la pulizia automatica è sospesa fino a Pulisci (`_Live.edited`).
 
 Il motore (vox.live) lavora in thread propri e comunica per eventi, che finiscono in
 code. Un timer globale (`app.timer`, indipendente dalle pagine aperte) le svuota e applica
@@ -77,6 +80,10 @@ _STYLE = """
   .vox-clean { color: var(--q-primary); }
   .vox-later { font-size: .85rem; font-style: italic; opacity: .6; }
   .vox-fix { background: rgba(255, 193, 7, .38); border-radius: 3px; padding: 0 .18em; font-weight: 600; }
+  .vox-text .vox-line:empty { min-height: 1.5em; }  /* una riga vuota scritta a mano separa i paragrafi */
+  .vox-edited-note { margin-bottom: .6rem; }
+  .vox-editor .q-field__inner, .vox-editor .q-field__control, .vox-editor .q-field__native { height: 100%; }
+  .vox-editor textarea { font-size: 1.15rem; line-height: 1.5; resize: none; }
 </style>
 """
 
@@ -113,6 +120,9 @@ class _Live:
     clean_on_stop: bool = False          # la casella delle Impostazioni, fotografata all'avvio dell'ascolto
     clean_requested: bool = False        # "stopped" con frasi nuove: il timer avvia la pulizia
     lines_at_start: int = 0              # quante frasi c'erano quando è partito questo ascolto
+    # Testo modificato a mano (vedi `_apply_edit`). Sta qui, non nella pagina, perché vale per tutte le schede.
+    # Finché è acceso la pulizia automatica non parte più: la mano dell'utente vale più di Claude. Lo spegne Pulisci.
+    edited: bool = False
     clean_events: queue.SimpleQueue[tuple[int, str, Any]] = field(default_factory=queue.SimpleQueue)
 
 
@@ -157,11 +167,21 @@ class _Widgets:
     language: ui.toggle | None = None
     warning: ui.label | None = None
     # testo
+    text_title: ui.label | None = None
     save: ui.button | None = None
+    copy_btn: ui.button | None = None
+    clear_btn: ui.button | None = None
     info: ui.label | None = None
     scroll: ui.scroll_area | None = None
     transcript: ui.html | None = None
     rendered: str = ""
+    # modifica a mano (per pagina: la bozza non esce dalla scheda in cui si scrive)
+    edit_btn: ui.button | None = None
+    apply_btn: ui.button | None = None
+    cancel_edit_btn: ui.button | None = None
+    editor: ui.textarea | None = None
+    editing: bool = False
+    edit_base: str = ""                  # il testo esportato quando è iniziata la modifica
     # intestazione
     file_btn: ui.button | None = None
     # finestra Impostazioni
@@ -273,7 +293,8 @@ def _apply_live_event(event: LiveEvent) -> tuple[str, str] | None:
         # Se una pulizia precedente è ancora in corso (Registra e subito Annulla), lo stato lo dice ancora.
         s.state, s.status, s.level, s.provisional = "idle", _STATUS_CLEANING if s.cleaning else _STATUS_IDLE, 0.0, ""
         s.engine = None
-        if s.clean_on_stop and len(s.lines) > s.lines_at_start:   # solo se questo ascolto ha dato frasi
+        # Solo se questo ascolto ha dato frasi, e solo se il testo non è stato modificato a mano.
+        if s.clean_on_stop and not s.edited and len(s.lines) > s.lines_at_start:
             s.clean_requested = True
     return None
 
@@ -395,6 +416,9 @@ def _stop_live() -> None:
 
 def _toggle_live(w: _Widgets) -> None:
     if _live.state == "idle":
+        if w.editing:   # il pulsante è già spento: vale per una pagina rimasta indietro
+            ui.notify("Applica o annulla la modifica prima di registrare.", type="warning")
+            return
         _start_live(w)
     else:
         _stop_live()
@@ -453,6 +477,11 @@ def _render_transcript() -> str:
         parts.append(f'<div class="vox-prov">{escape(s.provisional)} …</div>')
     if not parts:
         return '<div class="vox-empty">Premi Registra e parla: il testo comparirà qui.</div>'
+    if s.edited and not cleaned_shown:
+        # La casella delle Impostazioni resta accesa ma non fa più nulla: lo si dice, altrimenti sembra rotta.
+        parts.insert(0, '<div class="vox-cap">Modificato a mano</div>'
+                        '<div class="vox-later vox-edited-note">La pulizia automatica è sospesa finché non premi '
+                        'Pulisci: le frasi registrate dopo restano come sono.</div>')
     if cleaned_shown:
         parts.insert(0, '<div class="vox-cap">Originale</div>')
         parts.append('<div class="vox-cap vox-cap-clean">Ripulito</div>')
@@ -475,11 +504,47 @@ def _clear_transcript() -> None:
     s.lines.clear()
     s.provisional, s.info = "", ""
     s.cleaned, s.cleaned_count, s.lines_at_start = [], 0, 0
+    s.edited = False   # testo nuovo, da zero: la pulizia automatica torna a valere
     s.clean_gen += 1   # un risultato in arrivo non appartiene più a questo testo
     if s.cleaning:
         s.cleaning = False
         if s.state == "idle":
             s.status = _STATUS_IDLE
+
+
+def _can_edit(state: str, cleaning: bool) -> bool:
+    """Si modifica a registrazione ferma e a pulizia finita: altrimenti il testo cambierebbe sotto le mani."""
+    return state == "idle" and not cleaning
+
+
+def _apply_edit(text: str, base: str) -> str | None:
+    """Rende definitivo il testo modificato a mano. `base` è il testo esportato quando la modifica è
+    iniziata. Restituisce None se applicata, altrimenti il motivo del rifiuto (e il testo non cambia).
+
+    Il testo scritto sostituisce quello di prima, senza più distinzione tra originale e ripulito: ogni
+    riga diventa una frase (le righe vuote restano, servono a separare i paragrafi). Da qui in poi la
+    pulizia automatica è sospesa (`edited`), fino a Pulisci."""
+    s = _live
+    if not _can_edit(s.state, s.cleaning):
+        return "L'ascolto o la pulizia sono ripartiti: applica la modifica a registrazione ferma."
+    if _transcript_text() != base:
+        # Un'altra scheda ha registrato nel frattempo: applicare cancellerebbe quelle frasi.
+        return ("Il testo è cambiato mentre lo modificavi (da un'altra scheda). "
+                "La tua bozza resta qui: selezionala e copiala (Ctrl+C) prima di annullare.")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text == base:
+        return None   # Applica senza aver cambiato nulla: lo stato resta com'è (e la pulizia non si sospende)
+    lines = [line.rstrip() for line in text.split("\n")]   # una riga di soli spazi è una riga vuota
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    s.lines = lines
+    s.cleaned, s.cleaned_count = [], 0
+    s.provisional, s.info = "", ""
+    s.clean_gen += 1   # una pulizia vecchia non deve rimpiazzare quello che hai scritto
+    s.edited = bool(s.lines)   # testo vuoto = come Pulisci: niente da proteggere
+    return None
 
 
 async def _copy_transcript() -> None:
@@ -520,6 +585,34 @@ async def _save_transcript() -> None:
         ui.notify(f"Salvataggio non riuscito: {exc}", type="negative")
         return
     ui.notify(f"Salvato: {target}", type="positive")
+
+
+def _begin_edit(w: _Widgets) -> None:
+    if not _can_edit(_live.state, _live.cleaning):   # il pulsante è già spento: vale per una pagina rimasta indietro
+        ui.notify("Si modifica a registrazione ferma e a pulizia finita.", type="warning")
+        return
+    w.edit_base = _transcript_text()   # lo scatto con cui `_apply_edit` verifica che nessuno abbia toccato il testo
+    w.editor.value = w.edit_base       # solo qui: nel tick riscriverebbe quello che l'utente sta digitando
+    w.editing = True
+    _refresh(w)                        # l'editor deve essere visibile prima del focus
+    w.editor.run_method("focus")
+
+
+def _end_edit(w: _Widgets) -> None:
+    w.editing = False
+    w.editor.value = ""
+    w.edit_base = ""
+    _refresh(w)
+
+
+def _confirm_edit(w: _Widgets) -> None:
+    reason = _apply_edit(w.editor.value or "", w.edit_base)
+    if reason is not None:
+        # Notifica solo di questa pagina (non `_add_note`, che va a tutte le schede), e la bozza resta nell'editor.
+        ui.notify(reason, type="warning", multi_line=True)
+        return
+    _end_edit(w)
+    ui.notify("Modifica applicata.", type="positive")
 
 
 def _start_file_job(w: _Widgets) -> None:
@@ -671,16 +764,25 @@ def _build_record_bar(w: _Widgets) -> None:
 def _build_text_panel(w: _Widgets) -> None:
     with ui.column().classes("w-full grow min-h-0 gap-2 px-4 pb-4 no-wrap"):
         with ui.row().classes("w-full items-center no-wrap gap-2"):
-            ui.label("Testo").classes("text-sm font-medium opacity-70")
+            w.text_title = ui.label("Testo").classes("text-sm font-medium opacity-70")
             w.info = ui.label("").classes("text-xs opacity-60")
             ui.space()
+            w.apply_btn = ui.button("Applica", icon="check", on_click=lambda: _confirm_edit(w)).props("unelevated")
+            w.apply_btn.tooltip("Il testo scritto qui diventa quello da salvare e copiare")
+            w.cancel_edit_btn = ui.button("Annulla", icon="close", on_click=lambda: _end_edit(w)).props("flat")
+            w.apply_btn.set_visibility(False)
+            w.cancel_edit_btn.set_visibility(False)
+            w.edit_btn = ui.button("Modifica", icon="edit", on_click=lambda: _begin_edit(w)).props("outline")
+            w.edit_btn.tooltip("Correggi il testo a mano (a registrazione ferma)")
             w.save = ui.button("Salva .txt", icon="save", on_click=_save_transcript).props("unelevated")
             w.save.tooltip("Salva il testo in un file .txt")
-            ui.button("Copia", icon="content_copy", on_click=_copy_transcript).props("outline")
-            ui.button("Pulisci", icon="delete_sweep", on_click=_clear_transcript).props("flat")
+            w.copy_btn = ui.button("Copia", icon="content_copy", on_click=_copy_transcript).props("outline")
+            w.clear_btn = ui.button("Pulisci", icon="delete_sweep", on_click=_clear_transcript).props("flat")
         w.scroll = ui.scroll_area().classes("w-full grow min-h-0 vox-text")
         with w.scroll:
             w.transcript = ui.html(_render_transcript(), sanitize=False)
+        w.editor = ui.textarea().props("outlined").classes("w-full grow min-h-0 vox-editor")
+        w.editor.set_visibility(False)
 
 
 def _build_settings_dialog(w: _Widgets) -> None:
@@ -767,14 +869,16 @@ def _elapsed_s(state: str, started_at: float) -> float:
     return 0.0
 
 
-def _record_button(state: str, file_job_running: bool, warm_state: str) -> tuple[str, str, str, bool]:
+def _record_button(state: str, file_job_running: bool, warm_state: str, editing: bool = False) -> tuple[str, str, str, bool]:
     """Testo, icona, colore e abilitazione del pulsante Registra. Dice sempre cosa succede
     davvero (e cosa farà se premuto). Resta bloccato mentre i modelli si caricano; se il
-    caricamento è fallito si sblocca, perché «Registra» riprova e riferisce l'errore."""
+    caricamento è fallito si sblocca, perché «Registra» riprova e riferisce l'errore.
+    Resta bloccato anche mentre questa pagina modifica il testo, ma solo a riposo: se un'altra
+    scheda ha avviato l'ascolto, «Ferma» deve restare cliccabile anche da qui."""
     if state == "idle":
         if warm_state == "loading":
             return "Preparo...", "hourglass_empty", "grey", False
-        return "Registra", "mic", "primary", not file_job_running
+        return "Registra", "mic", "primary", not file_job_running and not editing
     return {
         "loading": ("Annulla", "close", "negative", True),
         "listening": ("Ferma", "stop", "negative", True),
@@ -785,7 +889,7 @@ def _record_button(state: str, file_job_running: bool, warm_state: str) -> tuple
 def _refresh(w: _Widgets) -> None:
     """Allinea i widget di questa pagina allo stato."""
     s, job = _live, _file
-    label, icon, color, enabled = _record_button(s.state, job.running, _warm.state)
+    label, icon, color, enabled = _record_button(s.state, job.running, _warm.state, w.editing)
     w.record.set_text(label)
     w.record.props(f"icon={icon} color={color}")
     w.record.set_enabled(enabled)
@@ -803,6 +907,17 @@ def _refresh(w: _Widgets) -> None:
     w.warning.set_text(s.warning)
     w.warning.set_visibility(bool(s.warning))
     w.info.set_text(s.info)
+    can_edit = _can_edit(s.state, s.cleaning)
+    w.text_title.set_text("Testo · modifica in corso" if w.editing else "Testo")
+    w.scroll.set_visibility(not w.editing)
+    w.editor.set_visibility(w.editing)
+    w.edit_btn.set_visibility(not w.editing)
+    w.edit_btn.set_enabled(can_edit)
+    w.apply_btn.set_visibility(w.editing)
+    w.apply_btn.set_enabled(can_edit)   # se un'altra scheda ha avviato l'ascolto, la bozza resta ma non si applica
+    w.cancel_edit_btn.set_visibility(w.editing)
+    for button in (w.save, w.copy_btn, w.clear_btn):   # lavorano sul testo confermato, non sulla bozza
+        button.set_enabled(not w.editing)
     rendered = _render_transcript()
     if rendered != w.rendered:
         w.rendered = rendered

@@ -299,6 +299,130 @@ def test_alla_chiusura_dell_app_si_chiudono_anche_le_pulizie_in_corso(live, monk
     assert calls == [1]
 
 
+# --- modifica a mano -----------------------------------------------------------------
+
+def test_durante_la_modifica_registra_e_bloccato_ma_solo_a_riposo():
+    assert gui._record_button("idle", False, "ready", editing=True) == ("Registra", "mic", "primary", False)
+    assert gui._record_button("idle", False, "ready", editing=False)[3] is True
+    # Un'altra scheda ha avviato l'ascolto: da qui Ferma deve restare cliccabile.
+    assert gui._record_button("listening", False, "ready", editing=True)[::3] == ("Ferma", True)
+    assert gui._record_button("loading", False, "ready", editing=True)[::3] == ("Annulla", True)
+
+
+def test_si_modifica_solo_a_riposo_e_a_pulizia_finita():
+    assert gui._can_edit("idle", False)
+    assert not gui._can_edit("idle", True)
+    for state in ("loading", "listening", "stopping"):
+        assert not gui._can_edit(state, False)
+
+
+def test_applica_sostituisce_il_testo_e_copia_salva_usano_quello_scritto(live):
+    live.lines, live.cleaned, live.cleaned_count = ["Ehm, uno.", "Ehm, due."], ["Uno.", "Due."], 2
+    base = gui._transcript_text()
+    live.clean_gen = 4
+    assert gui._apply_edit("Uno e due.\n\nTre.", base) is None
+    assert gui._transcript_text() == "Uno e due.\n\nTre."              # le righe vuote (paragrafi) restano
+    assert (live.cleaned, live.cleaned_count, live.edited) == ([], 0, True)
+    assert live.clean_gen == 5                                          # una pulizia vecchia non rimpiazza il testo
+
+
+def test_applica_normalizza_i_fine_riga_e_toglie_i_vuoti_ai_bordi(live):
+    assert gui._apply_edit("\r\n\r\nUno.\r\nDue.\r\n\r\n", "") is None
+    assert live.lines == ["Uno.", "Due."]
+
+
+def test_applica_tratta_le_righe_di_soli_spazi_come_righe_vuote(live):
+    # Una riga di soli spazi non è `:empty` per il CSS: senza questa regola il paragrafo sparirebbe alla vista.
+    assert gui._apply_edit("  \n\t \nUno.  \n   \nDue.\n \n", "") is None
+    assert live.lines == ["Uno.", "", "Due."]
+
+
+def test_applica_senza_aver_cambiato_nulla_non_tocca_lo_stato(live):
+    # Modifica + Applica senza digitare: il blocco Originale/Ripulito resta e la pulizia non si sospende.
+    live.lines, live.cleaned, live.cleaned_count, live.clean_gen = ["Ehm, uno."], ["Uno."], 1, 3
+    base = gui._transcript_text()
+    assert gui._apply_edit(base, base) is None
+    assert (live.lines, live.cleaned, live.cleaned_count, live.edited, live.clean_gen) == (["Ehm, uno."], ["Uno."], 1, False, 3)
+    assert "Originale" in gui._render_transcript() and "Modificato a mano" not in gui._render_transcript()
+
+
+def test_applica_con_testo_vuoto_su_testo_vuoto_non_sospende_la_pulizia(live):
+    assert gui._apply_edit("", "") is None
+    assert (live.lines, live.edited) == ([], False)
+
+
+def test_applica_un_testo_vuoto_equivale_a_pulisci(live):
+    live.lines, live.edited = ["Uno."], True
+    assert gui._apply_edit(" \n  \n", "Uno.") is None
+    assert (live.lines, live.edited) == ([], False)                     # nessun testo da proteggere: la pulizia torna attiva
+
+
+def test_applica_e_rifiutato_se_l_ascolto_o_la_pulizia_sono_ripartiti(live):
+    live.lines = ["Uno."]
+    for state, cleaning in (("loading", False), ("listening", False), ("stopping", False), ("idle", True)):
+        live.state, live.cleaning = state, cleaning
+        assert gui._apply_edit("Cambiato.", "Uno.") is not None
+        assert (live.lines, live.edited) == (["Uno."], False)           # il testo non si tocca
+
+
+def test_applica_e_rifiutato_se_un_altra_scheda_ha_cambiato_il_testo(live):
+    # Scheda A apre l'editor su «Uno.»; la scheda B registra «Due.» e ferma; poi A preme Applica.
+    live.lines = ["Uno."]
+    base = gui._transcript_text()
+    live.lines.append("Due.")
+    reason = gui._apply_edit("Uno modificato.", base)
+    assert reason is not None and "scheda" in reason
+    assert live.lines == ["Uno.", "Due."] and not live.edited           # la frase di B non si perde
+
+
+def test_dopo_una_modifica_lo_stop_non_chiede_la_pulizia(live):
+    live.lines = ["Ehm, uno."]
+    assert gui._apply_edit("Uno.", "Ehm, uno.") is None
+    live.state, live.clean_on_stop, live.lines_at_start = "stopping", True, 0
+    live.lines.append("Ehm, due.")                                      # frase registrata dopo la modifica
+    gui._apply_live_event(LiveEvent("stopped"))
+    assert not live.clean_requested
+    assert gui._transcript_text() == "Uno.\nEhm, due."                   # resta com'è, senza passare da Claude
+
+
+def test_pulisci_riaccende_la_pulizia_automatica(live):
+    live.lines = ["Ehm, uno."]
+    gui._apply_edit("Uno.", "Ehm, uno.")
+    gui._clear_transcript()
+    assert not live.edited
+    live.state, live.clean_on_stop, live.lines_at_start = "stopping", True, 0
+    live.lines.append("Ehm, due.")
+    gui._apply_live_event(LiveEvent("stopped"))
+    assert live.clean_requested
+
+
+def test_un_risultato_di_pulizia_arrivato_dopo_la_modifica_viene_scartato(live):
+    live.lines, live.clean_gen = ["Ehm, uno."], 1
+    gui._apply_edit("Uno a mano.", "Ehm, uno.")
+    assert gui._apply_clean_event((1, "done", (["Uno di Claude."], 1))) is None
+    assert gui._transcript_text() == "Uno a mano."
+
+
+def test_il_testo_modificato_e_protetto_dall_html_e_ha_la_didascalia(live):
+    live.lines = ["x"]
+    gui._apply_edit("<script>alert(1)</script> & altro", "x")
+    rendered = gui._render_transcript()
+    assert "<script>" not in rendered and "&lt;script&gt;" in rendered and "&amp;" in rendered
+    assert rendered.index("Modificato a mano") < rendered.index("&lt;script&gt;")
+    assert "sospesa" in rendered                                         # dice perché la casella non fa più nulla
+
+
+def test_senza_modifica_non_c_e_didascalia(live):
+    live.lines = ["Uno."]
+    assert "Modificato a mano" not in gui._render_transcript()
+
+
+def test_una_riga_vuota_resta_una_riga_nel_blocco(live):
+    live.lines = ["x"]
+    gui._apply_edit("Uno.\n\nDue.", "x")
+    assert '<div class="vox-line"></div>' in gui._render_transcript()   # il CSS le dà un'altezza
+
+
 # --- caricamento anticipato dei modelli e blocco del pulsante Registra ---------------------
 
 def test_registra_e_bloccato_finche_i_modelli_non_sono_pronti():
