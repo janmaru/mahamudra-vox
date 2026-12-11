@@ -17,12 +17,13 @@ accesa di default, che manda il testo ad Anthropic: vedi [Pulizia del testo](#pu
 
 1. [Installazione](#installazione)
 2. [Uso](#uso)
-3. [Come funziona il testo live](#come-funziona-il-testo-live)
-4. [Configurazione](#configurazione)
-5. [Misure](#misure)
-6. [Test](#test)
-7. [Limiti noti](#limiti-noti)
-8. [Struttura](#struttura)
+3. [Eseguibile](#eseguibile)
+4. [Come funziona il testo live](#come-funziona-il-testo-live)
+5. [Configurazione](#configurazione)
+6. [Misure](#misure)
+7. [Test](#test)
+8. [Limiti noti](#limiti-noti)
+9. [Struttura](#struttura)
 
 ## Installazione
 
@@ -92,7 +93,7 @@ finisce fuori vista):
 ```
 ┌ Vox · Voice to text ────────────────── [Da file audio] [Impostazioni] ┐
 │ [Registra]  00:12  ▮▮▮▮▯▯  In ascolto               [IT | EN | Auto]   │
-│ Testo                            [Salva .txt] [Copia] [Pulisci]        │
+│ Testo                [Modifica] [Salva .txt] [Copia] [Pulisci]         │
 │ ┌────────────────────────────────────────────────────────────────────┐ │
 │ │ testo trascritto: definitivo in nero, provvisorio in grigio        │ │
 │ └────────────────────────────────────────────────────────────────────┘ │
@@ -110,9 +111,18 @@ finisce fuori vista):
   fallisce (per esempio senza rete al primo avvio) compare un avviso e il pulsante si sblocca
   comunque: *Registra* riprova a caricarli e dice l'errore. Il primo avvio in assoluto scarica i
   modelli (vedi Installazione).
-- **Testo**: in testa ci sono **Salva .txt**, **Copia** e **Pulisci**, che lavorano sul
-  testo definitivo (quello ripulito, se c'è: vedi [Pulizia del testo](#pulizia-del-testo)).
-  Dopo **Ferma** il testo resta.
+- **Testo**: in testa ci sono **Modifica**, **Salva .txt**, **Copia** e **Pulisci**. Gli ultimi
+  tre lavorano sul testo definitivo (quello ripulito, se c'è: vedi
+  [Pulizia del testo](#pulizia-del-testo)). Dopo **Ferma** il testo resta.
+- **Modifica**: a registrazione ferma (e a pulizia finita) il blocco del testo diventa un'area di
+  testo, dove correggi a mano il testo definitivo (il ripulito, se c'è). **Applica** lo rende il
+  testo da copiare e salvare, **Annulla** scarta la bozza. Ogni riga è una frase, e le righe vuote
+  restano (servono a separare i paragrafi). Mentre modifichi, Registra, Salva .txt, Copia e Pulisci
+  sono bloccati. Dopo Applica compare un solo blocco, con l'etichetta «Modificato a mano» e senza più
+  il confronto Originale/Ripulito, e **la pulizia automatica è sospesa fino a Pulisci**: le frasi
+  registrate dopo restano come sono, senza passare da Claude. Se nel frattempo un'altra scheda ha
+  registrato, Applica viene rifiutato e la bozza resta nell'area di testo (selezionala e copiala con
+  Ctrl+C). Vale per il testo dal microfono, non per i `.txt` di «Da file audio».
 - **Impostazioni**: microfono, qualità (*Bilanciata* o *Veloce*), durata della pausa che
   chiude una frase, salvataggio dell'audio in WAV, pulizia del testo con Claude. Si cambiano
   a registrazione ferma.
@@ -150,6 +160,9 @@ maiuscole restano come sono («allora praticamente» non diventa «cioè»).
   parole, i due blocchi si somigliano molto: per questo **le parole corrette sono evidenziate in
   giallo** nel blocco «Ripulito». Se non c'erano errori da correggere, i due blocchi sono identici e
   non c'è nessuna evidenziazione.
+- Se hai modificato il testo a mano (**Modifica**, **Applica**), la pulizia automatica non parte più
+  alle registrazioni successive, finché non premi **Pulisci**: la tua correzione vale più di quella di
+  Claude, e non viene rimandata ad Anthropic.
 - La casella «Ripulisci il testo con Claude a fine registrazione» è nelle Impostazioni, **accesa
   di default**. Togli la spunta per restare tutto in locale. La scelta vale per tutte le schede e
   resta se ricarichi la pagina, ma **non** tra un avvio e l'altro (le Impostazioni non si salvano):
@@ -215,6 +228,48 @@ vox live --from-file audio.wav              # prova senza parlare: usa un file c
 ```
 
 Codici di uscita: `0` ok, `1` errore, `130` interrotto.
+
+## Eseguibile
+
+`dist\Vox.exe` è un unico file per Windows (PyInstaller, come `Friedrich.exe` di md_viewer), senza
+console e con l'icona di Vox: si apre con un doppio clic ed è pensato per non richiedere Python sul PC (non provato su un
+PC che non ce l'ha). Contiene la
+finestra; `vox live`, `vox file` e `vox devices` restano nel venv.
+
+Per costruirlo (dalla cartella del progetto):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[build]"
+.\.venv\Scripts\python.exe -m PyInstaller vox.spec --noconfirm --clean
+```
+
+Dura un paio di minuti e produce circa 124 MiB. `build\` e `dist\` sono ignorati da git.
+L'icona `app_icon.ico` è già nel repository; per rifarla:
+`.\.venv\Scripts\python.exe scripts\generate_icon.py` (disegna un microfono con Pillow).
+Chiudi `Vox.exe` prima di ricostruire: un exe in esecuzione blocca `dist\`.
+
+Cosa c'è da sapere:
+
+- **I modelli non sono nell'exe.** Al primo avvio `base` e `small` (circa 600 MB) si scaricano da
+  Hugging Face nella cache dell'utente, come dal venv. La rete serve solo la prima volta.
+- **L'avvio è lento.** L'exe è un file unico (*onefile*): a ogni avvio si estrae in una cartella
+  temporanea, e la finestra compare dopo circa 8-9 s su questo PC (modelli già in cache). La cartella
+  `%TEMP%\_MEI...` sparisce alla chiusura normale; se il processo viene ucciso resta lì (circa 300 MB ciascuna)
+  e si può cancellare. Se l'attesa pesa, in `vox.spec` si passa a una cartella (*onedir*).
+- **Il log è l'unico posto dove vedere cosa succede.** Senza console l'output va in
+  `%LOCALAPPDATA%\Vox\vox.log` (all'avvio, se supera 1 MB, diventa `vox.log.1`): errori, avvisi di Hugging Face e
+  l'avanzamento del download.
+- **Con argomenti passa alla riga di comando**: `Vox.exe gui --browser --no-open --port 8099`.
+  I comandi che stampano (`devices`, `file`) scrivono nel log e non sul terminale: usali dal venv.
+  Un argomento non valido (anche un file trascinato sull'icona) non apre nessuna finestra: l'errore
+  è nel log.
+- **Non è firmato.** SmartScreen o Defender possono avvisare o bloccare un exe non firmato di questa
+  dimensione. Non è stato provato su un altro PC.
+- **La pulizia con Claude** resta com'è: serve `claude` nel `PATH` dell'utente. Senza, la casella
+  nelle Impostazioni è disattivata (provato con l'exe).
+
+File coinvolti: `vox.spec`, `vox_exe.py` (ingresso dell'exe), `app_icon.ico`,
+`scripts/generate_icon.py`. Dettagli in [docs/technical-analysis.md](docs/technical-analysis.md#141-windows-executable).
 
 ## Come funziona il testo live
 
@@ -316,7 +371,11 @@ quindi la segmentazione e il motore multi-thread si provano in modo deterministi
   (`--from-file`, e `gui --simulate-file` per la finestra).
 - **Finestra nativa**: la GUI è stata verificata a fondo nel browser (modalità `--browser`);
   la finestra nativa (pywebview) è stata solo avviata, e i selettori di file e il salvataggio
-  con la finestra di dialogo di sistema non sono stati provati.
+  con la finestra di dialogo di sistema non sono stati provati. Lo stesso vale per **Modifica**,
+  provato solo in Chrome senza finestra (headless), compreso il caso di due schede.
+- **Modifica**: una bozza non applicata si perde se ricarichi la pagina. Dopo Applica non c'è
+  annullamento (solo Pulisci azzera tutto). La pulizia automatica resta sospesa per tutto il testo
+  fino a Pulisci, anche per le frasi registrate dopo: non si può ripulire solo la parte nuova.
 - **Microfono muto o scollegato**: dopo 3 s senza audio compare un avviso, ma l'ascolto non si
   ferma da solo. Se il sistema perde audio (computer sotto carico) compare un altro avviso.
   Se l'ascolto si interrompe per un errore, la frase in corso non viene trascritta. Non è stato
@@ -342,6 +401,13 @@ quindi la segmentazione e il motore multi-thread si provano in modo deterministi
   lanciato da `claude.CMD` (provato con uno shim `.cmd` e con processi di prova, non con una vera
   richiesta bloccata).
 - **Linux e macOS**: non provati.
+- **Eseguibile**: costruito dalla cartella di lavoro, quindi comprende anche le modifiche non
+  ancora salvate in git. Provato solo su questo PC, dove Python è installato: non su un PC pulito.
+  Verificato: la finestra si apre e si chiude pulita, `file` dà lo stesso testo del venv, i
+  microfoni vengono elencati, il primo scaricamento di un modello da una cache vuota funziona
+  (provato con `tiny`). **Non verificato**: l'ascolto dal microfono vero. L'ascolto simulato nella
+  finestra nativa è stato ripetuto 5 volte: 2 complete, 1 ferma alla seconda frase dopo averla
+  tagliata (non riprodotta e non spiegata), 2 non leggibili dallo script di prova.
 
 ## Struttura
 
@@ -357,5 +423,9 @@ src/vox/
 ├── cli.py           # vox live | file | devices | gui
 └── ui/app.py        # finestra NiceGUI
 scripts/bench_models.py
+scripts/generate_icon.py   # disegna app_icon.ico (Pillow, extra `build`)
 tests/
+vox_exe.py           # ingresso di Vox.exe (log, freeze_support, finestra o CLI)
+vox.spec             # PyInstaller: dist\Vox.exe
+app_icon.ico         # icona dell'exe
 ```

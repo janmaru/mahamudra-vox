@@ -57,6 +57,7 @@ Vox is a single-user, single-computer application. There are no accounts, no pro
 | F11 | Test without speaking | Uses a recorded file as if it were the microphone. | CLI `live --from-file`, `gui --simulate-file` |
 | F12 | Browser mode | Runs the window in a browser on the same computer. | `vox gui --browser` |
 | F13 | Text cleaning | At the end of each recording, corrects only the words that the recognition got wrong (homophones, accents, split or joined words, mangled words) with `claude -p`; nothing is removed or rewritten. The original stays above the corrected text. | Settings dialog (checkbox), text panel |
+| F14 | Manual editing | Edits the final text by hand in a plain text area, when no recording or cleaning is running. After an edit, the automatic cleaning is suspended until "Pulisci". | Text panel |
 
 ## 4. Screens and UI states
 
@@ -70,7 +71,7 @@ Vox is a single-user, single-computer application. There are no accounts, no pro
 | Preparo... | Preparing... | Main button, disabled and grey with an hourglass, while the models load after the window opens |
 | Carico i modelli (la prima volta li scarica)... | Loading the models (the first time it downloads them)... | Status line while the models load after the window opens |
 | Registra | Record | Main button when idle |
-| Annulla | Cancel | Main button while the model is loading; file dialog |
+| Annulla | Cancel | Main button while the model is loading; file dialog; the editor (discards the draft) |
 | Ferma | Stop | Main button while listening |
 | Chiusura... | Closing... | Main button while the last sentences are finished |
 | Pronto | Ready | Status when idle at start |
@@ -79,6 +80,10 @@ Vox is a single-user, single-computer application. There are no accounts, no pro
 | Fermo. | Stopped. | Status after stopping |
 | Italiano / English / Auto | Italian / English / Auto | Language toggle |
 | Testo | Text | Heading of the text panel |
+| Testo · modifica in corso | Text · editing in progress | Heading of the text panel while the editor is open |
+| Modifica | Edit | Text panel; opens the editor |
+| Applica | Apply | Text panel while editing; makes the written text the final text |
+| Modificato a mano | Edited by hand | Small caption above the text after an edit was applied |
 | Salva .txt | Save .txt | Text panel |
 | Copia / Pulisci | Copy / Clear | Text panel |
 | Qualità | Quality | Settings and file dialog |
@@ -107,7 +112,7 @@ Vox  Voice to text                                 [Da file audio]  [gear]
 -------------------------------------------------------------------------
 [Registra]  00:12  [#####.....]  In ascolto: parla pure.
                                                 [Italiano | English | Auto]
-Testo                                  [Salva .txt]  [Copia]  [Pulisci]
+Testo                      [Modifica]  [Salva .txt]  [Copia]  [Pulisci]
 +-----------------------------------------------------------------------+
 | Confirmed sentences, one per line (black)                             |
 | Provisional text in grey italic, followed by " …"                   |
@@ -116,7 +121,7 @@ Testo                                  [Salva .txt]  [Copia]  [Pulisci]
 
 - **Header**: name, subtitle, "Da file audio" and the settings gear.
 - **Record bar**: the main button, the elapsed time (mm:ss), the level meter, the status line, the language toggle. A warning line appears below when needed.
-- **Text panel**: the heading, a line with the sentence information (for example, the audio length and the confirmation time of the last sentence), the three buttons, and the text area. Confirmed text is black; provisional text is grey italic. When the text area is empty, it shows "Premi Registra e parla: il testo comparirà qui." (Press Record and speak: the text will appear here.)
+- **Text panel**: the heading, a line with the sentence information (for example, the audio length and the confirmation time of the last sentence), the four buttons, and the text area. Confirmed text is black; provisional text is grey italic. When the text area is empty, it shows "Premi Registra e parla: il testo comparirà qui." (Press Record and speak: the text will appear here.) While the editor is open, the text area is replaced by an editable text field of the same size, and "Modifica" by "Applica" and "Annulla" (see [section 5.13](#513-editing-the-text-by-hand)).
 
 ### 4.3 Dialogs
 
@@ -278,9 +283,9 @@ The models `tiny` and `turbo` are available in the command line only (`vox live 
 
 | Action | Text used | Result |
 |---|---|---|
-| Salva .txt | The cleaned text where it exists, confirmed sentences otherwise (see [5.12](#512-text-cleaning)), one per line | Native window: system save dialog, default name `trascrizione.txt`, folder the output folder. Browser: a download named `trascrizione.txt`. |
+| Salva .txt | The cleaned text where it exists, confirmed sentences otherwise (see [5.12](#512-text-cleaning)), one per line; after a manual edit, the text as written (see [5.13](#513-editing-the-text-by-hand)) | Native window: system save dialog, default name `trascrizione.txt`, folder the output folder. Browser: a download named `trascrizione.txt`. |
 | Copia | Same as Salva .txt | Copies to the clipboard; notification "Testo copiato negli appunti." (Text copied to the clipboard.) |
-| Pulisci | Not applicable | Clears confirmed sentences, the cleaned text, the pending provisional text and the sentence information line. A cleaning still running is discarded. Allowed while recording; recording continues, and new sentences appear. |
+| Pulisci | Not applicable | Clears confirmed sentences, the cleaned text, the pending provisional text and the sentence information line, and ends the "edited by hand" state (the automatic cleaning is active again). A cleaning still running is discarded. Allowed while recording; recording continues, and new sentences appear. |
 
 If there is no text, Salva .txt and Copia show "Non c'è ancora testo da salvare." or "Non c'è ancora testo da copiare." (no text to save or copy yet). The text is not saved automatically. Quitting the application loses any unsaved text.
 
@@ -366,6 +371,7 @@ The window calls it "Ripulisci" and "Ripulito", but what it does is **correct th
 | New recording while cleaning | Allowed. If the new recording also asks for a cleaning, the older result is discarded; the new cleaning covers all the text. Known limit: if that second cleaning fails, the first one is not recovered (the original text is, as always). |
 | Failure | Orange notification "Pulizia del testo non riuscita, resta l'originale: ..." (Text cleaning failed, the original is kept) with the reason: `claude` not found, not logged in, time out (300 s), reply not readable, or a reply with a different number of lines. The original is kept. |
 | Dictated text as data | The dictated text is always treated as text to correct, never as an instruction: a dictated question or a dictated "ignore the previous instructions" stayed in the text as words in the hand tests. The guard also limits what an instruction could do, because only close-spelling substitutions pass. |
+| After a manual edit | The cleaning does not start any more at the end of the next recordings, until "Pulisci": the user's own correction wins over the model's, and the edited text is not sent to Anthropic again. See [5.13](#513-editing-the-text-by-hand). |
 
 **Measured quality.** One benchmark, built for this; its scripts and recordings are not in the repository. 28 reference sentences, 4 of them with numbers left out (Whisper writes digits, which is not an error to fix), read by two synthetic Italian voices at two speeds: 112 recordings. They were transcribed with Whisper `small` (the model of the final text), clean and with noise (10 dB) and a narrow band, and compared with the reference text. The result is 105 unique sentences (80 with at least one wrong word, 25 already right) and 251 wrong words. `small` had at least one wrong word in 30% of the clean recordings and 76% of the noisy ones. With the final settings and one run of `haiku`:
 
@@ -377,6 +383,21 @@ The window calls it "Ripulisci" and "Ripulito", but what it does is **correct th
 | 12 lines of speech full of fillers that the previous prompt rewrote (all 12) | the new contract changes 2, the two that had really wrong words |
 
 Corrected: «partitaiva» → «partita IVA», «taziere» → «tastiere», «intro» → «entro», «advocato Perretti» → «avvocato Ferretti», «avvenire» → «a venire», «Ponte D'Era» → «Pontedera». Not corrected: sentences mangled beyond recognition («Amio Fariri, Emanuele Mandare, ve lo diciamo tu» for «A mio parere è meglio rimandare, però decidi tu»), names that the text does not allow to guess («Cacina» for «Cascina»), and corrections too far from the heard word, which the guard refuses on purpose. An earlier, slightly less strict version of the guard corrected 20% in two runs with `haiku` and 20% in one run with `sonnet`: a stronger model did not improve the result. The numbers change from run to run, and the benchmark is synthetic: they say nothing about real speech into the user's microphone.
+
+### 5.13 Editing the text by hand
+
+A small editor for the final text of a live recording. It does not apply to the `.txt` files made by "Da file audio", which go straight to disk.
+
+| Aspect | Rule |
+|---|---|
+| When | "Modifica" is enabled only when the engine is idle and no cleaning is running. During a recording, or while the text is being cleaned, the button is disabled. |
+| What is edited | The same text that "Copia" and "Salva .txt" use: the cleaned text where it exists (followed by the sentences that came after the last cleaning), otherwise the confirmed sentences. It is one block of free text, one sentence per line. |
+| While editing | The text area is replaced by an editable field of the same size, and the heading reads "Testo · modifica in corso". "Applica" and "Annulla" replace "Modifica". "Registra", "Salva .txt", "Copia" and "Pulisci" are disabled: they work on the confirmed text, not on the draft. |
+| "Annulla" | Discards the draft; the text is as it was. |
+| "Applica" | If the text was not changed, nothing happens (the state stays as it was, and the automatic cleaning is not suspended). Otherwise the written text becomes the final text: each line becomes one sentence, trailing spaces are removed (a line of spaces is an empty line), empty lines are kept (they separate paragraphs), empty lines at the start and at the end are dropped, and line ends are normalised. The difference between original and cleaned text is gone: one block is shown, under the caption "Modificato a mano", with a note that the automatic cleaning is suspended. "Copia" and "Salva .txt" use this text. A text with only spaces counts as an empty text, like "Pulisci". Notification: "Modifica applicata." (Edit applied.) |
+| Cleaning after an edit | Suspended, for all the text, until "Pulisci": the sentences recorded after the edit stay as recorded. The checkbox in Settings stays on but has no effect meanwhile; the note above the text says so. A cleaning result still on its way when the edit is applied is discarded. |
+| Several browser tabs | The text is shared, the draft is not: it lives in the tab where it is written. If another tab recorded something while this one was editing, "Applica" is refused (see [section 7](#7-errors-and-warnings)): applying would delete those sentences. The draft stays in the field, so it can be selected and copied (Ctrl+C). If another tab starts listening while this one is editing, "Applica" is disabled until the recording stops; "Ferma" stays available. |
+| Not kept | A draft that was not applied is lost if the page is reloaded. There is no undo after "Applica": only "Pulisci", which clears everything. |
 
 ## 6. Inputs and outputs
 
@@ -419,6 +440,9 @@ Notifications (toasts) and warnings appear in the window; in the command line th
 | Fatal file job problem | Red message in the dialog: for example "Percorso inesistente: ...", "Nessun file audio supportato in ...", or "Impossibile creare la cartella di output ..." (Path does not exist: ..., No supported audio file in ..., or Cannot create the output folder ...). | Job ends; no file written. |
 | Unexpected file job error | Error: "Errore imprevisto: ..." (Unexpected error: ...) | Job ends. |
 | Text cleaning fails | Warning: "Pulizia del testo non riuscita, resta l'originale: ..." (Text cleaning failed, the original is kept: ...), with the reason. | The original text stays; Copia and Salva .txt use it. |
+| Edit applied while the text changed in another tab | Warning, in this tab only: "Il testo è cambiato mentre lo modificavi (da un'altra scheda). La tua bozza resta qui: selezionala e copiala (Ctrl+C) prima di annullare." (The text changed while you were editing it, from another tab. Your draft stays here: select it and copy it before cancelling.) | Nothing is applied; the draft stays in the field. |
+| Edit applied while listening or cleaning restarted | Warning: "L'ascolto o la pulizia sono ripartiti: applica la modifica a registrazione ferma." (Listening or cleaning started again: apply the edit when the recording is stopped.) | Nothing is applied. The button is normally already disabled; this is for a page that is behind. |
+| Edit opened while listening or cleaning | Warning: "Si modifica a registrazione ferma e a pulizia finita." (Edit when the recording is stopped and the cleaning is finished.) | The editor does not open. |
 
 ## 8. Limitations and open points
 
@@ -451,12 +475,13 @@ These items were not verified during development. They are listed here because e
 | 8 | Two languages in one sentence. | Only one language per sentence. |
 | 9 | A listening error loses the sentence in progress. | The sentence in progress is lost. |
 | 10 | The first model download cannot be interrupted. | Pressing Stop during the download takes effect only when loading ends. |
+| 11 | The manual editor in the native window (pywebview). It was tried in a browser (headless Chrome, including two tabs), not in the native window. | The size of the text field and the focus on opening are not confirmed there. |
 
 ### 8.4 State and sessions
 
 - Confirmed text lives in memory only. It is lost when the application closes, unless saved.
 - In browser mode, all tabs and reloads share the same recording and text. Closing a tab does not stop the microphone; Stop or closing the whole program does.
-- In browser mode, each tab's settings are its own; a reload resets them to the defaults.
+- In browser mode, each tab's settings are its own; a reload resets them to the defaults. A draft in the manual editor is also its tab's own: a reload loses it. The text it edits, once applied, and the "edited by hand" state are shared by all tabs.
 - In native window mode, closing the window stops everything.
 
 ### 8.5 Other limitations
@@ -464,7 +489,7 @@ These items were not verified during development. They are listed here because e
 - Interface language: Italian only. There is no English interface.
 - Output formats: `.txt` only. No subtitle formats (SRT, VTT).
 - No automatic saving. No history of past sessions.
-- No installer or packaged executable; the application is started from the virtual environment.
+- No installer. A single-file Windows executable, `Vox.exe`, can be built from the project (see [technical analysis, 14.1](technical-analysis.md#141-windows-executable)); it is not signed and has only been tried on the development PC. It opens the window; `live`, `file` and `devices` are available only from the virtual environment. Its window appears after about 8 to 9 s, because the file unpacks itself at every start, and the first start downloads the models (about 600 MB).
 - CPU only. There is no GPU support in the code.
 - Live text lags behind speech by about 1 to 2 s (provisional). Confirmed text appears about 2.4 s after the pause for short sentences and about 3.7 s (up to 4.6 s) for long ones, plus the pause itself (measured in a simulation with recorded audio).
 - Sentences without pauses are cut at 25 s. The cut can split a word.

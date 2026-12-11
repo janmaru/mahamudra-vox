@@ -26,6 +26,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Per costruire Vox.exe (vedi vox.spec): PyInstaller, e Pillow per scripts/generate_icon.py.
+# Provato solo con PyInstaller 6.22.3: gli hook di nicegui e pywebview possono cambiare tra versioni.
+build = ["pyinstaller>=6.10,<7", "pillow>=10"]
 
 [project.scripts]
 vox = "vox.cli:main"

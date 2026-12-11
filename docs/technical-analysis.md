@@ -112,6 +112,9 @@ Dependency rules visible in the code:
 | `ui/app.py` | Single-screen GUI. Module-level state, one global timer, per-page widgets. | `run()`, `main()` | everything above, NiceGUI |
 | `__main__.py` | `python -m vox` entry; calls `cli.main`. | none | `cli` |
 | `scripts/bench_models.py` | Stand-alone benchmark of models on CPU (not part of the package). | `main()` | faster-whisper |
+| `vox_exe.py` | Entry point of `Vox.exe` only (not part of the package): log file when there is no console, `freeze_support()`, then the window or the CLI. See [14.1](#141-windows-executable). | `main()`, `attach_log_if_no_console()`, `log_path()` | `vox.ui.app`, `vox.cli` |
+| `vox.spec` | PyInstaller spec for `dist\Vox.exe`. | none | PyInstaller |
+| `scripts/generate_icon.py` | Draws `app_icon.ico` with Pillow (not part of the package). | `build_master()`, `main()` | Pillow |
 
 ## 4. Threading model
 
@@ -384,7 +387,7 @@ The GUI keeps all shared state at module level, so that it survives page reloads
 | Name | Type | Contents |
 |---|---|---|
 | `_options` | `_Options` | `native` (bool) and `simulate_file`. Set by `run()`. |
-| `_live` | `_Live` | `engine`, event queue, `state` (idle, loading, listening, stopping), `status`, `level`, `started_at`, confirmed `lines`, `provisional`, `provisional_seq`, `info`, `warning`; for the cleaning: `clean_enabled`, `cleaned`, `cleaned_count`, `cleaning`, `clean_gen`, `clean_on_stop`, `clean_requested`, `lines_at_start`, and the clean event queue `clean_events`. |
+| `_live` | `_Live` | `engine`, event queue, `state` (idle, loading, listening, stopping), `status`, `level`, `started_at`, confirmed `lines`, `provisional`, `provisional_seq`, `info`, `warning`; for the cleaning: `clean_enabled`, `cleaned`, `cleaned_count`, `cleaning`, `clean_gen`, `clean_on_stop`, `clean_requested`, `lines_at_start`, and the clean event queue `clean_events`; for the manual editing: `edited` (see [8.9](#89-manual-editing)). |
 | `_file` | `_FileJob` | Thread, cancel event, event queue, `running`, `progress`, `log_lines`, `log_epoch`, `last_dir`. |
 | `_notes` | list of `_Note` | The last 20 notifications, with increasing ids. |
 | `_transcriber` | `Transcriber` or `None` | One shared model cache, created on first use, under `_transcriber_lock`. |
@@ -392,7 +395,7 @@ The GUI keeps all shared state at module level, so that it survives page reloads
 
 ### 8.2 Per-page widgets
 
-`_Widgets` holds the widgets of one page load: buttons, labels, the transcript HTML, dialogs, inputs and the last notification id the page has shown (`seen_note`). Each browser page builds its own `_Widgets` in `_build_page`, which also starts `ui.timer(0.1, _page_tick)`. Settings controls (microphone, quality, pause, WAV) and the language toggle belong to the page, so their values are per page. The cleaning checkbox is the exception: its value is `_live.clean_enabled`, shared by all pages, because a reload or a second tab must not switch on, unseen, a feature that sends the text out. The checkbox calls `_set_clean_enabled` on change, and `_refresh` aligns each page's box to the state.
+`_Widgets` holds the widgets of one page load: buttons, labels, the transcript HTML, dialogs, inputs and the last notification id the page has shown (`seen_note`). Each browser page builds its own `_Widgets` in `_build_page`, which also starts `ui.timer(0.1, _page_tick)`. Settings controls (microphone, quality, pause, WAV) and the language toggle belong to the page, so their values are per page. The cleaning checkbox is the exception: its value is `_live.clean_enabled`, shared by all pages, because a reload or a second tab must not switch on, unseen, a feature that sends the text out. The checkbox calls `_set_clean_enabled` on change, and `_refresh` aligns each page's box to the state. The manual editor is page state too: `editing`, `edit_base` (the exported text when the edit started), and the widgets `edit_btn`, `apply_btn`, `cancel_edit_btn`, `editor`; so a draft never leaves the page where it is written.
 
 ### 8.3 Timers and event flow
 
@@ -419,7 +422,7 @@ flowchart LR
 
 - `_apply_pending` (global timer) drains the three queues and calls `_apply_live_event`, `_apply_clean_event` and `_apply_file_event`. After the live events it starts the cleaning if `clean_requested` is set. It runs with or without open pages.
 - `_page_tick` (per page) shows each note whose id is greater than `seen_note`, then calls `_refresh(w)`. Each page therefore shows each notification once.
-- `_refresh` sets every widget from the state. It updates the transcript only when the rendered HTML changes, and scrolls to the end when it does.
+- `_refresh` sets every widget from the state. It updates the transcript only when the rendered HTML changes, and scrolls to the end when it does. It never writes the editor's value (only `_begin_edit` and `_end_edit` do): at 0.1 s it would overwrite what the user is typing. It only switches the visibility and the enabled flags of the text panel.
 - Transcript text is HTML-escaped before rendering (`test_il_testo_trascritto_e_protetto_dall_html`).
 
 ### 8.4 State transitions
@@ -430,7 +433,7 @@ flowchart LR
 | `loading` event | `loading`, with the model message as status. Ignored when `stopping`. |
 | `ready` event | `listening`; `started_at` is set; status "In ascolto: parla pure." (Listening: go ahead and speak.). Ignored when `stopping`. |
 | "Annulla" (Cancel) or "Ferma" (Stop) | `_stop_live`: state becomes `stopping`; the engine's stop is requested. Status depends on whether loading or listening was active. |
-| `stopped` event | `idle`; level, provisional text and engine reference cleared. If `clean_on_stop` is set and the recording added sentences (`len(lines) > lines_at_start`), `clean_requested` is set; the global timer then starts the cleaning (see [8.7](#87-text-cleaning)). |
+| `stopped` event | `idle`; level, provisional text and engine reference cleared. If `clean_on_stop` is set, the text was not edited by hand (`not edited`) and the recording added sentences (`len(lines) > lines_at_start`), `clean_requested` is set; the global timer then starts the cleaning (see [8.7](#87-text-cleaning)). |
 | `error` event | Notification only; the state is changed by the `stopped` event that follows. |
 | `warning` event | Stored in `warning` and shown as notification. |
 
@@ -494,6 +497,28 @@ Decisions and limits:
 | Status | While idle and loading, `_refresh` shows `_STATUS_WARMING` instead of `_live.status`. The text is kept short so that it fits on one line and the layout does not move. |
 
 Measured on the test computer, one run per step: import of `faster_whisper` 0.29 s, model `base` 1.14 s, model `small` 1.78 s, VAD 0.09 s, about 3.3 s in total; with the models in memory, from Registra to the `ready` event 0.01 to 0.12 s depending on the microphone. In a browser (headless Edge) on a freshly started server: button blocked about 2.4 s, then enabled; 0.34 s from the click to "Ferma" and "In ascolto" (including the polling); the whole flow up to the cleaned text worked (see section 8.7).
+
+### 8.9 Manual editing
+
+Functional rules are in [functional-analysis.md, section 5.13](functional-analysis.md#513-editing-the-text-by-hand). Implementation:
+
+| Item | Where | What happens |
+|---|---|---|
+| Permission | `_can_edit(state, cleaning)` | True only when `state == "idle"` and not `cleaning`. Used by `_refresh` (to enable "Modifica" and "Applica"), by `_begin_edit` (for a page that is behind) and by `_apply_edit`. |
+| Open | `_begin_edit(w)` | Takes `edit_base = _transcript_text()`, puts it in the editor, sets `w.editing`, calls `_refresh(w)` so that the field is visible, then `run_method("focus")`. |
+| Apply | `_apply_edit(text, base)` | Pure state function, returns `None` or the reason for refusing. Refuses if `_can_edit` is false, or if `_transcript_text() != base` (another tab recorded in the meantime: applying would delete those sentences). Normalises line ends. If the text equals `base` it returns without touching the state (an Applica with no change must not suspend the cleaning or replace the original with the cleaned text). Otherwise: each line is right-trimmed (a line of spaces is an empty line, which the CSS rule `.vox-line:empty` gives a height), empty lines at both ends are dropped, `lines` is replaced, `cleaned` and `cleaned_count` are reset, `provisional` and `info` are cleared, `clean_gen` is incremented, and `edited = bool(lines)`. |
+| Page action | `_confirm_edit(w)` | Calls `_apply_edit`; on a refusal it shows `ui.notify` on this page only (not `_add_note`, which reaches every tab) and leaves the draft in the editor. On success it calls `_end_edit(w)` (empties the editor, clears `editing` and `edit_base`). |
+| Suspended cleaning | `_apply_live_event`, `stopped` | The condition `not s.edited` keeps `clean_requested` from being set. The checkbox is not touched: it stays as the user left it. |
+| End of the state | `_clear_transcript` | Sets `edited = False`: the text starts again from zero and the automatic cleaning is active again. |
+| Display | `_render_transcript` | With `edited` and no cleaned block, the caption "Modificato a mano" and a note about the suspended cleaning are inserted at the top. The text is HTML-escaped as usual. |
+| Record button | `_record_button(..., editing)` | While idle and `editing`, the button is disabled; in the other states it is not affected, so that "Ferma" stays clickable if another tab started listening. `_toggle_live` also refuses to start while `w.editing` (server-side guard for a page that is behind). |
+
+Decisions:
+
+- **Free text, not a per-sentence editor.** The edit replaces the original/cleaned pairing (`lines`/`cleaned`) with `lines` only. The pairing cannot survive free edits: lines can be merged, split or deleted.
+- **The `base` snapshot instead of a revision counter.** Comparing the exported text is enough to detect "someone else changed the text" and needs no new state; the price is that two changes that leave the same text go unnoticed, which is harmless.
+- **No cleaning of the new sentences after an edit.** Option chosen with the user: a single rule ("edited by hand: no cleaning until Pulisci") instead of tracking which lines are the user's. The alternative, cleaning only the sentences after the edit, would need `cleaned`, `_export_lines` and the rendering to work on an offset.
+- **Not allowed while recording.** The final sentences keep arriving in `lines` and would mix with what the user writes.
 
 ## 9. File batch pipeline
 
@@ -640,7 +665,7 @@ From `pyproject.toml` (requires Python 3.12 or later):
 
 Transitive packages recorded during tests: ctranslate2 4.9.2, onnxruntime 1.32.0.
 
-Build backend: setuptools 68 or later. Package discovery under `src`. No installer or executable packaging exists.
+Build backend: setuptools 68 or later. Package discovery under `src`. The optional extra `build` (`pyinstaller>=6.10,<7`, `pillow>=10`; installed during the build: PyInstaller 6.22.3, pyinstaller-hooks-contrib 2026.11, Pillow 13.0.0) builds the Windows executable, see [14.1](#141-windows-executable). There is no installer.
 
 ## 12. Performance measurements
 
@@ -705,7 +730,7 @@ To turn this into a measurement, the same audio file would be run through both p
 
 The test suite runs without models and without a microphone. The VAD is a fake that decides from amplitude (`tests\conftest.py`), and the speech-to-text component is a fake. `test_vad.py` is the only file that uses the real VAD model, shipped inside faster-whisper, so no download is needed.
 
-Counts come from reading the test files and match the latest pytest run (266 passed).
+Counts come from reading the test files and match the latest pytest run (282 passed).
 
 | File | Functions | Cases | What is covered |
 |---|---|---|---|
@@ -715,14 +740,14 @@ Counts come from reading the test files and match the latest pytest run (266 pas
 | `test_files.py` | 12 | 12 | Single file with any extension; folder filter and order; parameters passed to the transcriber; skip unless overwrite; name collisions; one failing file does not stop others; write error does not stop batch; clear error for an uncreatable output folder; empty text creates no file; cancel keeps finished files; progress reaches 1; missing path and empty folder. |
 | `test_live.py` | 15 | 15 | Event sequence and models used; a provisional never follows its own final; auto language follows the last sentence; a model error does not stop later sentences; backlog warning; Stop still transcribes the sentence in progress; a source that will not open gives an error and stops; `stopped` arrives even if source shutdown fails; Stop during model loading; no-audio warning; overflow warning; WAV recording; statistics; invalid language rejected; level events. |
 | `test_segmenter.py` | 16 | 20 | Silence produces nothing; one sentence gives start, provisionals and final; provisional grows with the sentence; uncertain zone does not cause empty provisionals; short noise discarded; two sentences separated by a long pause; short pause does not split; custom pause threshold; long sentence closes with the shorter pause; forced cut at the hard limit; flush closes an open sentence; result does not depend on block size; reset starts from zero; wrong VAD output length raises; non-mono input rejected; incoherent configuration rejected (one parametrized test with 5 cases). |
-| `test_ui_state.py` | 41 | 41 | Timer is zero if listening never started; timer counts only while listening or stopping; clock format; `ready` sets listening; late events after Stop do not re-enable the button; a final replaces its provisional; the next sentence's provisional stays; `stopped` returns to idle; transcript is HTML-escaped; placeholder when empty. Cleaning: `stopped` requests it only with the option on and new sentences; a successful cleaning shows the cleaned block; a failed one keeps the original and warns; an unexpected error is reported, not lost in the thread; an old result is discarded; Pulisci discards a result on its way; Copia and Salva use the cleaned text and keep later sentences; the original is grey above and the cleaned text below, HTML-escaped; the provisional text stays in the original block; the "Ripulito" block never shows a sentence that was not cleaned, and says how many are missing (singular and plural); the corrected words are marked and the others are not, nothing is marked when nothing changed, and the marked text is HTML-escaped; `_apply_pending` links stop, cleaning and result; Registra during a cleaning (the result arrives while listening); a second Ferma discards the first cleaning; Pulisci during a recording does not block the cleaning at the next Ferma; Annulla after a Registra keeps the "cleaning" status; the checkbox choice lives in the state, not in the page; shutting down closes the running cleanings. Model warm-up: Registra is disabled while the models load, enabled when ready, and enabled when the loading failed; the other states of the button do not depend on the warm-up; the warm-up loads `base` and `small` and the VAD and then marks ready; a failed warm-up unblocks the button and warns once; the warm-up starts at application start (`run` registers it); two simultaneous calls to `_get_transcriber` build one `Transcriber`. The `live` fixture replaces `clean_lines` with a function that fails, so no test can start the real `claude`. |
+| `test_ui_state.py` | 57 | 57 | Timer is zero if listening never started; timer counts only while listening or stopping; clock format; `ready` sets listening; late events after Stop do not re-enable the button; a final replaces its provisional; the next sentence's provisional stays; `stopped` returns to idle; transcript is HTML-escaped; placeholder when empty. Cleaning: `stopped` requests it only with the option on and new sentences; a successful cleaning shows the cleaned block; a failed one keeps the original and warns; an unexpected error is reported, not lost in the thread; an old result is discarded; Pulisci discards a result on its way; Copia and Salva use the cleaned text and keep later sentences; the original is grey above and the cleaned text below, HTML-escaped; the provisional text stays in the original block; the "Ripulito" block never shows a sentence that was not cleaned, and says how many are missing (singular and plural); the corrected words are marked and the others are not, nothing is marked when nothing changed, and the marked text is HTML-escaped; `_apply_pending` links stop, cleaning and result; Registra during a cleaning (the result arrives while listening); a second Ferma discards the first cleaning; Pulisci during a recording does not block the cleaning at the next Ferma; Annulla after a Registra keeps the "cleaning" status; the checkbox choice lives in the state, not in the page; shutting down closes the running cleanings. Model warm-up: Registra is disabled while the models load, enabled when ready, and enabled when the loading failed; the other states of the button do not depend on the warm-up; the warm-up loads `base` and `small` and the VAD and then marks ready; a failed warm-up unblocks the button and warns once; the warm-up starts at application start (`run` registers it); two simultaneous calls to `_get_transcriber` build one `Transcriber`. Manual editing: editing is allowed only when idle and not cleaning; Applica replaces the text (empty lines kept, copy and save use it) and resets the cleaned block and bumps the generation; line ends are normalised and empty lines at the edges dropped; a line of spaces becomes an empty line; Applica with nothing changed leaves the state alone (also an empty text over an empty text); an empty text counts as Pulisci and does not suspend the cleaning; Applica is refused while listening, stopping, loading or cleaning, and when another tab changed the text (the sentence of the other tab is not lost); after an edit `stopped` does not request the cleaning and the later sentences stay as recorded; Pulisci switches the cleaning back on; a late cleaning result does not replace the edited text; the edited text is HTML-escaped and has its caption (and the unedited text has none); an empty line stays a line in the block; Registra is disabled during an edit only when idle, so Ferma and Annulla stay enabled. The `live` fixture replaces `clean_lines` with a function that fails, so no test can start the real `claude`. |
 | `test_vad.py` | 3 | 3 | The VAD wrapper does not change its input; one probability per window in [0, 1]; silence is not speech. |
-| **Total** | **147** | **266** | |
+| **Total** | **163** | **282** | |
 
 Test gaps:
 
 - No test uses a real microphone, a real Whisper model, or a real audio file in the suite.
-- The GUI is tested only at the state-logic level (`test_ui_state.py`). Widgets, dialogs and layout are not in the suite. The blocked button, the click, the listening state and the two-colour display (original grey on top, cleaned text in blue below) were seen in a real browser: headless Edge driven through DevTools against a freshly started server, with a synthetic voice in place of the microphone, plus screenshots. That script is not in the repository. The settings dialog was not opened in that check, and the native window (pywebview) was not driven: only started and seen open.
+- The GUI is tested only at the state-logic level (`test_ui_state.py`). Widgets, dialogs and layout are not in the suite. The blocked button, the click, the listening state and the two-colour display (original grey on top, cleaned text in blue below) were seen in a real browser: headless Edge driven through DevTools against a freshly started server, with a synthetic voice in place of the microphone, plus screenshots. That script is not in the repository. The settings dialog was not opened in that check, and the native window (pywebview) was not driven: only started and seen open. The manual editor was driven in the same way (headless Chrome through DevTools, against a server with pre-loaded sentences and no models): open, type, apply, apply with no change, refusal when a second tab appended a sentence, and the buttons while another tab was listening. That script is not in the repository either.
 - The real `claude -p` call is not in the suite (it needs the network and a login). It was run by hand from Python on Windows with six invented sentences, and in a simulated recording with a synthetic Italian voice and the real Whisper models. Those scripts are not in the repository.
 - The browser end-to-end session, the native window launch check and the microphone probe were manual steps. Their scripts are not in the repository; only their results are recorded, in [section 12](#12-performance-measurements) and in the README.
 - Concurrency is tested through the live engine with fakes and simulated timing; there is no load test.
@@ -760,7 +785,59 @@ Defaults: models `tiny base small`; thread counts 4 and 8; windows 4 s (provisio
 
 Tests: `.\.venv\Scripts\python.exe -m pytest` (`testpaths = ["tests"]`).
 
-There is no packaging step, installer or executable build.
+### 14.1 Windows executable
+
+`dist\Vox.exe` is a single file for Windows, built with PyInstaller (the same approach as `Friedrich.exe` of md_viewer). It contains the window; the other commands stay in the virtual environment.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[build]"
+.\.venv\Scripts\python.exe -m PyInstaller vox.spec --noconfirm --clean
+```
+
+Result of the build on 2026-12-11: one file of 130,287,527 bytes (124 MiB), GUI subsystem (no console), icon `app_icon.ico`; about 2.5 minutes. `build\` and `dist\` are in `.gitignore`. The build uses the working tree, so it includes changes not yet committed. A running `Vox.exe` locks `dist\`: close it before a rebuild.
+
+| File | Role |
+|---|---|
+| `vox_exe.py` | Entry point of the executable. |
+| `vox.spec` | PyInstaller spec: one file, `console=False`, `upx=False`, `pathex=["src"]`. |
+| `app_icon.ico` | Icon, sizes 16 to 256 px. |
+| `scripts/generate_icon.py` | Draws the icon with Pillow: a white microphone on a blue disc. `--preview <png>` also writes a preview. |
+
+**Entry point.** `main()` in `vox_exe.py` does three things, and the order matters:
+
+1. `attach_log_if_no_console()`. In a windowed build `sys.stdout` and `sys.stderr` are `None`. uvicorn's log formatter and the Hugging Face download progress bar write to them, so the application could fail at start or at the first download. If either stream is `None`, both are bound to `%LOCALAPPDATA%\Vox\vox.log` (append, UTF-8, line-buffered). At start-up the main process rotates the file to `vox.log.1` if it is above 1,000,000 bytes (never while running, so a long session can grow past that). If another instance of `Vox.exe` holds the file open, Windows refuses the rename and the process keeps appending to the same file: the rotation has its own `try`, because a failure there once sent the whole log to the null device (reproduced with a 1.2 MB log held open: no text written, exit code 0). The child process of the window never rotates it. If the file cannot be opened, the null device is used. Nothing happens when a console exists, so a run from the virtual environment is unchanged.
+2. `multiprocessing.freeze_support()`. NiceGUI starts the native window in a spawned child process, which starts as `Vox.exe --multiprocessing-fork ...`. This call must come before argparse sees the arguments.
+3. No arguments: `vox.ui.app.run()` (window). Any argument: `vox.cli.main()`, so `Vox.exe gui --browser --no-open --port 8099` works. `devices`, `file` and `live` print to the log, not to a terminal. An invalid argument (a file dragged onto the icon, for example) opens no window: argparse's error is in the log.
+
+**Spec.** The hooks of pyinstaller-hooks-contrib cover nicegui (its data files), pywebview (the WebView2 libraries), clr, av, sounddevice, onnxruntime and uvicorn. The spec adds only what they do not cover: `collect_dynamic_libs("ctranslate2")` (no hook exists) and `collect_data_files("faster_whisper")` (the VAD model `assets/silero_vad_v6.onnx`, which `get_vad_model()` reads as a file). UPX is off: it is known to corrupt DLLs such as those of ctranslate2 and onnxruntime. The Whisper models are not bundled; they are downloaded on first use into the Hugging Face cache, as in the virtual environment. The window icon is taken by pywebview from the executable itself (`ExtractIconW` on `sys.executable`), so the `.ico` is not bundled as data.
+
+PyInstaller reports three hidden imports as not found (`pycparser.lextab`, `pycparser.yacctab`, `tzdata`) and a list of optional modules (IPython, pandas, matplotlib and others). None of them had a visible effect in the tests below.
+
+**No change to the application code was needed.** The checks that settled this: the default output folder is absolute (`<Documents>\Vox`); nothing is written next to `__file__` (in a one-file build that is a temporary folder); `cleaner.py` already starts `claude` with `CREATE_NO_WINDOW` and takes its input from a file.
+
+**Runtime behaviour.**
+
+- A one-file executable unpacks itself into `%TEMP%\_MEI...` at every start. The window appeared after 9.0 s and 7.9 s in two runs on this PC (models already in cache). The folder is removed at a normal exit and left behind if the process is killed (297 MB each, measured on seven folders left by killed test runs).
+- Closing the window ended all `Vox.exe` processes after 5.7 s. Closing it in the first moments after it appears, before WebView2 has finished starting, writes a pywebview trace (`WebView2 initialization failed ... E_ABORT`) to the log; no process was left behind.
+- One process holds the server and the models (about 650 MB of memory in the run measured); a second one holds the window.
+
+**Verified** (this PC, with Python installed, 2026-12-11; the 282 tests passed before the build):
+
+- Window: opens with the title "Vox" and the icon in the title bar, the whole interface is drawn (screenshot of the window), clean close, empty log.
+- `Vox.exe file` on a 16 s Italian clip (Windows voice "Elsa", model `base`): the same three sentences as `vox file` in the virtual environment.
+- `Vox.exe devices`: the same microphones as the virtual environment (PortAudio loads).
+- First download from an empty Hugging Face cache (`HF_HOME` pointing to an empty folder, `Vox.exe file -m tiny`): 75 MB downloaded, text written, exit code 0; the Hugging Face warnings (symlinks, missing `hf_xet`) went to the log.
+- `Vox.exe gui --browser --no-open --port 8099`: HTTP 200 after about 6 s; the server listens on `127.0.0.1` only.
+- Without `claude` in `PATH`, the Settings dialog states that the cleaning is not available.
+- Live simulation in the native window (`gui --simulate-file`, same clip, "Registra" pressed through UI Automation, text read from the window): five runs, with `claude` removed from the `PATH` of the process so that no text could leave the PC. Two gave all three sentences and ended with "Fermo." after about 20 s. One stopped after the second sentence, which had been cut after "microfono" (2.6 s of audio instead of 6.6 s). Two could not be read by the test script. The truncated run did not happen again and its cause is **not known**. The same clip run through the live engine from the virtual environment (no window, three runs) gave the same three phrases with the same lengths (2.8, 6.6 and 5.6 s). In the third sentence the final model wrote "da file audio" once and "da file ha audio" twice, in the executable too: that wording varies between runs and is not specific to the executable.
+
+**Not verified:**
+
+- Live listening from a real microphone through the executable.
+- The system Save dialog and the file and folder pickers in the executable (as in the virtual environment, see [15.1](#151-not-verified)).
+- A clean PC: without Python, and without the WebView2 runtime. Windows 11 ships the runtime.
+- SmartScreen and Defender on another PC (the file is not signed).
+- Start time as a folder (`onedir`); it was not built.
 
 ## 15. Known issues and open points
 

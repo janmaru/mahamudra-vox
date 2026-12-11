@@ -27,6 +27,7 @@ This document is the entry point. It describes the project, records what was don
 | Interfaces | A single-screen desktop window (NiceGUI, native window or browser mode) and a command-line tool. |
 | Processing | Recognition is local. Vox's own code makes no network calls, with one exception: the optional text cleaning sends the transcribed text (never the audio) to Anthropic through the `claude` command. It is on by default and can be switched off in Settings. faster-whisper downloads a model from Hugging Face the first time it is used. |
 | Package | Python package `vox`, source in `src\vox`. Commands: `vox` (CLI) and `vox-gui` (window). Python 3.12 or later. |
+| Executable | `dist\Vox.exe`, a single Windows file (PyInstaller), window only, designed to need no Python on the PC (not tried on one without it). Built from the project, not committed (see [section 8](#8-install-run-and-test)). |
 
 The UI shows the name "Vox" and the subtitle "Voice to text". The UI text is in Italian only.
 
@@ -164,6 +165,7 @@ Snapshot as of **2026-12-09**.
 - Microphone: 10 s ambient-noise probe (stream opens, levels read, no dropped blocks, stop in 0.1 s).
 - Two independent code reviews plus a third review, with findings fixed.
 - Model download with `pythonw` and an empty cache (`tiny`).
+- Windows executable `Vox.exe` (2026-12-11): window opens and closes cleanly, file transcription gives the same text as the virtual environment, microphones are listed, and the first model download from an empty cache works (`tiny`). The details, including a live-simulation run that stopped early and was not explained, are in [technical-analysis.md, 14.1](technical-analysis.md#141-windows-executable).
 - Tests: 73 test cases (65 test functions; three are parametrized, with 3, 3 and 5 cases). The last run gave **73 passed**.
 
 **Not verified** (these are stated as open in [functional-analysis.md](functional-analysis.md#8-limitations-and-open-points) and [technical-analysis.md](technical-analysis.md#15-known-issues-and-open-points)):
@@ -180,6 +182,8 @@ Snapshot as of **2026-12-09**.
 | 8 | Two languages in one sentence. Whisper picks one language per sentence. |
 | 9 | A listening error loses the sentence in progress. |
 | 10 | The first model download cannot be interrupted; Stop takes effect only when loading ends. |
+| 11 | `Vox.exe`: live listening from a real microphone; a PC without Python or without the WebView2 runtime; SmartScreen and Defender (the file is not signed). |
+| 12 | `Vox.exe`: one live-simulation run stopped after the second sentence (2.6 s of audio instead of 6.6 s). Not reproduced, cause unknown. |
 
 ## 8. Install, run and test
 
@@ -221,6 +225,15 @@ Test (no models or microphone needed; the VAD is replaced with a fake in most te
 ```
 
 Output folder default: `<Documents>\Vox`, or `VOX_OUTPUT` if set.
+
+Build the Windows executable (about 2.5 minutes, about 124 MiB; close any running `Vox.exe` first):
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[build]"
+.\.venv\Scripts\python.exe -m PyInstaller vox.spec --noconfirm --clean
+```
+
+The result is `dist\Vox.exe`. The models are not inside it: they are downloaded on first use. With no console, its output goes to `%LOCALAPPDATA%\Vox\vox.log`. How it is built and what was verified: [technical-analysis.md, 14.1](technical-analysis.md#141-windows-executable).
 
 > **Note**: Linux is not tried. It needs `libportaudio2` for `sounddevice`, and Qt libraries for the window (`pywebview[qt]`, installed on Linux only by `pyproject.toml`).
 
